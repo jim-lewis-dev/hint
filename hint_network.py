@@ -278,11 +278,7 @@ def _client_worker(body: dict) -> int:
 
 
 def _native_connection_closed(transport) -> bool:
-    # The pinned synchronous wrapper has no public health API. Keep its one
-    # implementation-specific check here; the supervising process also handles
-    # hangs or crashes independently of this check.
-    connection = getattr(transport, "_nc", None)
-    return bool(connection is not None and connection.is_closed)
+    return transport.is_closed
 
 
 def _server_worker(config: dict) -> int:
@@ -320,7 +316,7 @@ def _server_worker(config: dict) -> int:
         while not stop.wait(0.4):
             if _native_connection_closed(transport):
                 raise _error("NATS connection closed; reconnecting")
-            _emit({"event": "heartbeat"})
+            _emit({"event": "heartbeat", "connected": transport.is_connected})
         return 0
     except Exception as error:
         _emit({"event": "error", "error": _safe(error)})
@@ -347,6 +343,7 @@ def _stop_process(process) -> None:
 
 def _supervise(process, stop: threading.Event, state_callback=None) -> str:
     ready = False
+    connected = False
     deadline = time.monotonic() + SERVER_START_TIMEOUT
     buffer = b""
     while not stop.is_set():
@@ -375,12 +372,20 @@ def _supervise(process, stop: threading.Event, state_callback=None) -> str:
                 continue
             if event.get("event") == "ready":
                 ready = True
+                connected = True
                 deadline = time.monotonic() + SERVER_WATCHDOG_SECONDS
                 print(f"HINT listening on {hostname()}", flush=True)
                 if state_callback is not None:
                     state_callback("connected")
             elif event.get("event") == "heartbeat" and ready:
                 deadline = time.monotonic() + SERVER_WATCHDOG_SECONDS
+                current = event.get("connected") is True
+                if current != connected:
+                    connected = current
+                    if state_callback is not None:
+                        state_callback("connected" if connected else "unavailable")
+                    print("HINT NATS: connection restored." if connected else
+                          "HINT NATS: connection lost; reconnecting.", flush=True)
             elif event.get("event") == "error":
                 return _safe(event.get("error", "NATS worker failed"))
     return ""

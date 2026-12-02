@@ -210,6 +210,34 @@ class NetworkTests(unittest.TestCase):
         finally:
             network._stop_process(process)
 
+    def test_reconnecting_worker_reports_unavailable_without_being_restarted(self):
+        script = """
+import json,time
+for event in ({'event':'ready'}, {'event':'heartbeat','connected':False},
+              {'event':'heartbeat','connected':False}, {'event':'heartbeat','connected':True}):
+    print(json.dumps(event), flush=True)
+    time.sleep(0.02)
+time.sleep(10)
+"""
+        process = subprocess.Popen([sys.executable, "-u", "-c", script], stdout=subprocess.PIPE)
+        stop = threading.Event()
+        states = []
+
+        def record(state):
+            states.append(state)
+            if len(states) == 3:
+                stop.set()
+
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(network._supervise(process, stop, record), "")
+            self.assertEqual(states, ["connected", "unavailable", "connected"])
+            self.assertIsNone(process.poll(), "Reconnect must keep the existing worker alive")
+            self.assertEqual(output.getvalue().count("connection lost"), 1)
+            self.assertEqual(output.getvalue().count("connection restored"), 1)
+        finally:
+            network._stop_process(process)
+
     def test_local_only_server_does_not_spawn_child(self):
         with patch.object(hint, "config", return_value={"nats_server": None}), \
                 patch.object(subprocess, "Popen", side_effect=AssertionError("worker started")):

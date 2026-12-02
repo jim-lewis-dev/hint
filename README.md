@@ -220,6 +220,10 @@ is offline or asleep are not stored. A remote timeout may occur after an action
 has already launched; check status before repeating it. HINT does not blindly
 retry mutating requests.
 
+The local service stays running during a broker outage. Its network status
+changes to unavailable while reconnecting and returns to connected when the
+connection recovers; a running service alone does not prove broker access.
+
 Remote commands run as the receiving desktop user. Use a broker accessible only
 to trusted users and computers, with appropriate NATS authentication and network
 controls: a client permitted to send HINT requests can launch commands on the
