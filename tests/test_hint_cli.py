@@ -112,11 +112,40 @@ class CliTests(unittest.TestCase):
             self.assertTrue(errors.startswith('dirtsy:'))
 
     def test_definition_named_error_is_valid_data(self):
-        with patch('hint.list_signals', return_value={'error':{'action':'true'}}):
-            status, output, errors = self.invoke(['--list'])
-            self.assertEqual(status,0)
-            self.assertIn('error',output)
-            self.assertEqual(errors,'')
+        for name in ('error', 'failed', 'unsupported'):
+            with self.subTest(name=name), patch('hint.list_signals', return_value={name:{'action':'true'}}):
+                status, output, errors = self.invoke(['--list'])
+                self.assertEqual(status,0)
+                self.assertIn(name,output)
+                self.assertEqual(errors,'')
+
+    def test_invalid_replies_do_not_confirm_mutations_or_claim_a_running_service(self):
+        for argv in (['--fire', 'bell'], ['--remove', 'bell'], ['--stop', 'bell'], ['--status']):
+            with self.subTest(argv=argv), patch('hint_network.remote', return_value={}):
+                status, output, errors = self.invoke([*argv, '--remote', 'peer'])
+                self.assertNotEqual(status, 0)
+                self.assertEqual(output, '')
+                self.assertIn("Invalid response", errors)
+                self.assertEqual('may have taken effect' in errors, '--status' not in argv)
+
+    def test_incomplete_control_is_visible_even_when_some_runs_changed(self):
+        with patch('hint_runtime.request', return_value={'count':1,'unsupported':1}):
+            status, output, errors = self.invoke(['--pause', 'bell'])
+            self.assertNotEqual(status, 0)
+            self.assertIn('unsupported', errors)
+
+    def test_control_failure_counts_are_not_expanded_into_repeated_lines(self):
+        with patch('hint_network.remote', return_value={'count':0, 'failed':10000}):
+            status, output, errors = self.invoke(['--stop', 'bell', '--remote', 'peer'])
+            self.assertNotEqual(status, 0)
+            self.assertEqual(errors, "peer: 10000 failed.\n")
+
+    def test_remote_status_cannot_write_terminal_control_sequences(self):
+        result = {'service':'running', 'network':'connected\x1b[2J', 'message':'test\x1b[2J'}
+        with patch('hint_network.remote', return_value=result):
+            status, output, errors = self.invoke(['--status', '--remote', 'peer'])
+            self.assertEqual(status, 0)
+            self.assertNotIn('\x1b', output + errors)
 
     def test_wire_always_json_and_rejects_lifecycle_or_forwarding(self):
         for text in ('hint --help','hint --serve','hint --ready','hint --discover','hint --remote=a --list','other --list'):
@@ -212,6 +241,10 @@ class ConfigurationTests(unittest.TestCase):
         self.assertNotIn('alice', result)
         self.assertNotIn('private-password', result)
         self.assertIn('localhost:4222', result)
+
+    def test_an_empty_explicit_port_is_not_silently_replaced(self):
+        with self.assertRaises(HintError):
+            validate_config({'nats_server': 'nats://broker:'})
 
 
 if __name__ == '__main__':

@@ -1,11 +1,14 @@
 """HINT's single configuration format and standard per-user paths."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import math
 import os
 from pathlib import Path
 import re
+import time
 from urllib.parse import unquote, urlsplit
 
 
@@ -22,7 +25,7 @@ LOCK = DATA_DIR / ".hint.lock"
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 NAME = re.compile(r"^[A-Za-z0-9_-]+$")
 RTC_HELPER = "/usr/local/sbin/hint-rtc"
-DEFAULT_NATS_SERVER = "nats://127.0.0.1:4222"
+DEFAULT_NATS_SERVER = None
 DEFAULTS = {
     "nats_server": DEFAULT_NATS_SERVER,
     "wake_lead_seconds": 10,
@@ -33,6 +36,30 @@ DEFAULTS = {
 
 class HintError(Exception):
     """An actionable HINT configuration or operation error."""
+
+
+# Only the local worker and service share this monotonic clock. Agent Messenger
+# already converted the sender's expiry when the request arrived.
+_DEADLINE = ContextVar("hint_command_deadline", default=None)
+
+
+def check_deadline():
+    deadline = _DEADLINE.get()
+    if deadline is not None and time.monotonic() >= deadline:
+        raise HintError("HINT request expired before execution.")
+    return deadline
+
+
+@contextmanager
+def command_deadline(deadline):
+    if deadline is not None and (type(deadline) not in (float, int) or not math.isfinite(deadline)):
+        raise HintError("Invalid HINT command deadline.")
+    token = _DEADLINE.set(deadline)
+    try:
+        check_deadline()
+        yield
+    finally:
+        _DEADLINE.reset(token)
 
 
 def read_json(path: Path, default):
@@ -57,7 +84,7 @@ def validate_config(value: object) -> dict:
             raise HintError("nats_server must be a NATS URL or null for local-only use")
         try:
             url = urlsplit(server)
-            valid = (url.scheme in {"nats", "tls"} and url.hostname and
+            valid = (url.scheme in {"nats", "tls"} and url.hostname and not url.netloc.endswith(":") and
                      not url.query and not url.fragment and url.path in {"", "/"})
             port = url.port
             if not valid or (port is not None and not 1 <= port <= 65535) or any(c.isspace() for c in server):

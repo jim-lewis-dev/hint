@@ -679,6 +679,54 @@ class InstallTests(unittest.TestCase):
                 hint_ready.uninstall(self.paths)
         self.assertEqual(self.calls, [])
 
+    def test_same_revision_and_dependencies_preserve_running_service(self):
+        self.install()
+        old = self.paths.environment.resolve()
+        self.busy = 2
+        self.calls.clear()
+        with patch('hint_ready._installed_stack', return_value='same') as stack:
+            hint_ready.install(self.source, options(), self.paths, check_dependencies=True)
+        self.assertEqual(stack.call_count, 2)
+        self.assertEqual(list(self.paths.app.glob('env-*')), [old])
+        self.assertFalse(any(call[0] == 'sudo' or 'stop' in call or 'restart' in call or 'prepare_update' in call
+                             for call in self.calls))
+        self.assertIn('up to date', self.output.getvalue())
+
+    def test_same_version_changed_dependency_commit_activates_checked_environment(self):
+        self.install()
+        old = self.paths.environment.resolve()
+        self.calls.clear()
+        with patch('hint_ready._installed_stack', side_effect=['0.2@new', '0.2@old']) as stack:
+            hint_ready.install(self.source, options(), self.paths, check_dependencies=True)
+        self.assertEqual(self.paths.environment.resolve(), stack.call_args_list[0].args[0].parent.parent)
+        self.assertFalse(old.exists())
+        self.assertFalse(any(call[0] == 'sudo' for call in self.calls))
+        self.assertTrue(any(call[-1] == 'prepare_update' for call in self.calls))
+        self.assertEqual(sum(call[1:4] == ['-m', 'pip', 'install'] for call in self.calls), 1)
+
+    def test_dependency_only_update_preserves_active_runs_and_cleans_stage(self):
+        self.install()
+        old = self.paths.environment.resolve()
+        self.busy = 1
+        self.calls.clear()
+        with patch('hint_ready._installed_stack', side_effect=['new', 'old']), \
+                self.assertRaisesRegex(ReadyError, 'Finish or stop'):
+            hint_ready.install(self.source, options(), self.paths, check_dependencies=True)
+        self.assertEqual(list(self.paths.app.glob('env-*')), [old])
+        self.assertTrue(self.active)
+        self.assertFalse(any('stop' in call for call in self.calls))
+
+    def test_dependency_resolution_failure_preserves_active_environment(self):
+        self.install()
+        old = self.paths.environment.resolve()
+        self.fail_pip = True
+        self.calls.clear()
+        with self.assertRaisesRegex(ReadyError, 'package preparation failed'):
+            hint_ready.install(self.source, options(), self.paths, check_dependencies=True)
+        self.assertEqual(list(self.paths.app.glob('env-*')), [old])
+        self.assertTrue(self.active)
+        self.assertFalse(any('stop' in call for call in self.calls))
+
     def test_session_refresh_does_not_restart_service_or_interrupt_active_runs(self):
         self.install()
         self.busy = 3
@@ -807,18 +855,15 @@ class ReadyGitTests(unittest.TestCase):
         install.assert_not_called()
         self.assertEqual(self.git('-C', self.source, 'rev-parse', 'HEAD').stdout, original_head)
 
-    def test_same_revision_ensures_service_without_reinstalling_or_restarting(self):
+    def test_same_revision_still_checks_dependencies(self):
         self.paths.environment.mkdir(parents=True)
         revision = self.git('-C', self.source, 'rev-parse', 'HEAD').stdout
         (self.paths.environment / '.hint-revision').write_text(revision)
         (self.paths.environment / '.hint-owned').write_text('HINT managed environment\n')
-        self.paths.config.parent.mkdir(parents=True)
-        self.paths.config.write_text('{"nats_server": null}')
-        with patch('hint_ready.install') as install, patch('hint_ready._service') as service, patch('hint_ready._import_desktop_environment', return_value={}), patch('hint_ready._wait_running', return_value={'host': 'test', 'service': 'running', 'active_count': 2}), patch('hint_ready._preflight_update') as preflight:
+        with patch('hint_ready.install') as install, patch('hint_ready._preflight_update') as preflight:
             hint_ready.ready(self.source, options(), self.paths)
-        install.assert_not_called()
+        install.assert_called_once_with(self.source, options(), self.paths, check_dependencies=True)
         preflight.assert_not_called()
-        self.assertEqual([call.args for call in service.call_args_list], [('enable', 'hint.service'), ('start', 'hint.service')])
 
 
 if __name__ == '__main__':

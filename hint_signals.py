@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 try:
     from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -22,7 +23,7 @@ except ImportError:
     from backports.zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from hint_config import (
-    TABLE, LOCK, NAME, TIME_FORMAT, RTC_HELPER, HintError, config, read_json, sanitize_error,
+    TABLE, LOCK, NAME, TIME_FORMAT, RTC_HELPER, HintError, check_deadline, config, read_json, sanitize_error,
 )
 
 RTC_TIMEOUT = 5
@@ -44,7 +45,17 @@ def locked():
     handle = os.fdopen(fd, "a+")
     try:
         os.fchmod(fd, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if check_deadline() is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            # Avoid holding up the remote command queue behind a stalled editor.
+            while True:
+                deadline = check_deadline()
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(max(0, min(0.05, deadline - time.monotonic())))
     except BaseException:
         handle.close()
         raise
@@ -248,6 +259,7 @@ def _restore_wake(argument: str) -> None:
 
 def _commit_table(previous: dict, updated: dict) -> None:
     """Commit a user change, keeping the previous alarm if the change fails."""
+    check_deadline()
     now = datetime.now()
     old_wake = _next_wake(previous, now)
     new_wake = _next_wake(updated, now)

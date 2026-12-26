@@ -426,7 +426,28 @@ def _ready_message(paths, status):
         print('Details: journalctl --user -u hint.service -b -n 20 --no-pager')
 
 
-def install(source, args, paths=None):
+def _installed_stack(python):
+    """Read actual resolved versions and VCS revisions from this environment only."""
+    script = """
+import json, sys
+from importlib import metadata
+import hint, hint_network, agent_messenger, nats_transport, nats
+from agent_messenger import MessageTooLarge
+from nats_transport import NatsTransport
+NatsTransport.publish_live
+packages = {}
+for package in metadata.distributions():
+    name = package.metadata['Name'].lower().replace('_', '-')
+    if name in {'pip', 'wheel', 'setuptools'}:
+        continue
+    source = json.loads(package.read_text('direct_url.json') or '{}')
+    packages[name] = (package.version, source.get('vcs_info', {}).get('commit_id'))
+print(json.dumps([sys.version_info[:2], packages], sort_keys=True))
+"""
+    return _run([python, '-I', '-c', script], capture=True, timeout=20).stdout.strip()
+
+
+def install(source, args, paths=None, *, check_dependencies=False):
     paths = paths or Paths.current()
     if os.geteuid() == 0:
         raise ReadyError('Run this as your normal desktop user, without sudo.')
@@ -439,11 +460,14 @@ def install(source, args, paths=None):
     configuration, table = _configuration(paths, args)
     with install_lock(paths):
         _check_ownership(paths)
-        _preflight_update(paths)
-        print('Installing HINT...', flush=True)
-        _run(['sudo', 'apt-get', 'update'], timeout=600)
-        _run(['sudo', 'apt-get', 'install', '-y', 'python3-venv', 'python3-gi',
-              'gir1.2-gtk-3.0', 'mpv', 'xdg-utils', 'bash-completion', 'git'], timeout=600)
+        if check_dependencies:
+            print('Checking HINT dependencies...', flush=True)
+        else:
+            _preflight_update(paths)
+            print('Installing HINT...', flush=True)
+            _run(['sudo', 'apt-get', 'update'], timeout=600)
+            _run(['sudo', 'apt-get', 'install', '-y', 'python3-venv', 'python3-gi',
+                  'gir1.2-gtk-3.0', 'mpv', 'xdg-utils', 'bash-completion', 'git'], timeout=600)
         stage = Path(tempfile.mkdtemp(prefix='env-', dir=paths.app))
         (stage / '.hint-owned').write_text('HINT managed environment\n')
         python = stage / 'bin/python'
@@ -462,8 +486,27 @@ def install(source, args, paths=None):
         try:
             # venv paths remain permanent: moving them breaks script shebangs.
             _run(['python3', '-m', 'venv', stage], timeout=120)
-            _run([python, '-m', 'pip', 'install', source], timeout=600)
-            _run([python, '-m', 'pip', 'check'], timeout=30)
+            _run([python, '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', source], timeout=600)
+            _run([python, '-m', 'pip', 'check'], timeout=30, capture=True)
+            candidate = _installed_stack(python)
+            if check_dependencies:
+                # Compare actual Git commits too. A source change need not bump
+                # the package version. Activate the very environment we checked.
+                try:
+                    current = _installed_stack(paths.environment / 'bin/python')
+                except (ReadyError, OSError, subprocess.TimeoutExpired):
+                    current = None
+                if candidate and current == candidate:
+                    _validate_signals(python, table)
+                    shutil.rmtree(stage)
+                    print('HINT and its dependencies are up to date.')
+                    _replace_link(paths.app / 'source', source)
+                    _service('enable', 'hint.service')
+                    result = session(paths)
+                    _ready_message(paths, result)
+                    return result
+                print('HINT dependencies changed.', flush=True)
+                _preflight_update(paths)
             _validate_signals(python, table)
             _run([stage / 'bin/hint', '--help'], capture=True, timeout=10)
             _run([python, '-I', '-c', 'import hint, hint_runtime, hint_playback, hint_network, hint_completion'], timeout=10)
@@ -612,15 +655,7 @@ def ready(source, args, paths=None):
         raise ReadyError('Local and remote history have diverged. Resolve the Git history before updating.')
     after = _source_revision(source)
     if before == after and installed_revision == after and not args.enable_wake:
-        if args.server is not None or args.local:
-            configuration, table = _configuration(paths, args)
-            _validate_signals(paths.environment / 'bin/python', table)
-        print('HINT is already up to date.')
-        _replace_link(paths.app / 'source', source)
-        _service('enable', 'hint.service')
-        result = session(paths)
-        _ready_message(paths, result)
-        return result
+        return install(source, args, paths, check_dependencies=True)
     if before != after:
         print(f'Updating HINT from {before[:7]} to {after[:7]}...', flush=True)
         # Continue with the freshly fetched installer, not this older module.

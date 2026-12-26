@@ -27,6 +27,144 @@ def free_port():
 
 
 class NetworkTests(unittest.TestCase):
+    def test_worker_reports_versions_without_repository_urls_or_untrusted_metadata(self):
+        from unittest.mock import Mock
+        package = Mock(version="0.4.3")
+        package.read_text.return_value = json.dumps({
+            "url": "https://secret@example.test/repo", "vcs_info": {"commit_id": "abcd" * 10}
+        })
+        broken = Mock(version="unsafe\nversion")
+        broken.read_text.return_value = "broken"
+        with patch("importlib.metadata.distribution", side_effect=[
+                broken, package, package, Mock(version="2.16.0")]):
+            versions = network._stack_versions()
+        self.assertIn("agent-messenger=0.4.3@abcdabcdabcd", versions)
+        self.assertIn("nats-transport-wrapper=0.4.3@abcdabcdabcd", versions)
+        self.assertIn("nats-py=2.16.0", versions)
+        self.assertNotIn("unsafe", versions)
+        self.assertNotIn("secret", versions)
+
+    def test_command_carries_only_the_time_remaining_after_connection(self):
+        body = {"kind": "remote", "recipient": "hint_server_test", "argv": ["--fire", "once"],
+                "config": {"nats_server": "nats://broker:4987"}, "deadline": 15}
+        with patch("nats_transport.NatsTransport"), patch("agent_messenger.AgentMessenger") as stub, \
+                patch.object(network, "_emit"), patch.object(network, "time") as clock:
+            clock.monotonic.side_effect = [10, 14]
+            clock.time.return_value = 100
+            stub.return_value.request.return_value = '{"fired":true}'
+            self.assertEqual(network._client_worker(body), 0)
+            options = stub.return_value.request.call_args.kwargs
+            self.assertGreater(options["timeout"], 0)
+            self.assertLessEqual(options["timeout"], 1)
+            self.assertAlmostEqual(options["expires_at"], 100 + options["timeout"])
+
+    def test_expired_client_does_not_get_extra_time_to_send(self):
+        with patch.object(hint, "config", return_value={"nats_server": "nats://broker:4987"}), \
+                patch.object(network.subprocess, "run") as run:
+            with self.assertRaisesRegex(hint.HintError, "Nothing was sent"):
+                network.remote("test", ["--fire", "once"], timeout=0)
+            run.assert_not_called()
+
+    def test_truncated_worker_reply_is_ambiguous_after_a_mutation(self):
+        broken = subprocess.TimeoutExpired("client", 1, output=b'{"ok": true, "val')
+        with patch.object(hint, "config", return_value={"nats_server": "nats://broker:4987"}), \
+                patch.object(network.subprocess, "run", side_effect=broken) as run:
+            with self.assertRaisesRegex(hint.HintError, "may have taken effect"):
+                network.remote("test", ["--fire", "once"])
+            run.assert_called_once()
+
+    def test_set_uses_one_broker_even_if_settings_change_during_preflight(self):
+        first = {"nats_server": "nats://broker:4987"}
+        changed = {"nats_server": "nats://other:4222"}
+        reports = [{"op": "status", "capabilities": ["partial-set"]}, {"op": "set"}]
+        replies = [subprocess.CompletedProcess([], 0, json.dumps({"ok": True, "value": value}), "")
+                   for value in reports]
+        with patch.object(hint, "config", side_effect=[first, first, changed]), \
+                patch.object(network.subprocess, "run", side_effect=replies) as run:
+            network.remote("test", ["--set", "bell", "--popup", "now"])
+            servers = [json.loads(call.kwargs["input"])["config"]["nats_server"]
+                       for call in run.call_args_list]
+            self.assertEqual(servers, [first["nats_server"]] * 2)
+
+    def test_busy_peer_during_preflight_is_not_reported_as_outdated(self):
+        busy = {"error": "HINT is busy. This command was not run."}
+        with patch.object(hint, "config", return_value={"nats_server": "nats://broker:4987"}), \
+                patch.object(network, "_run_client", return_value=busy) as run:
+            result = network.remote("test", ["--set", "bell", "--popup", "now"])
+            self.assertIn("busy", result["error"])
+            self.assertNotIn("--ready", result["error"])
+            run.assert_called_once()
+
+    def test_missing_server_never_selects_a_broker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            with patch("hint_config.CONFIG", path), patch.object(network.subprocess, "run") as run:
+                for config in (None, {}, {"request_timeout_seconds": 3}):
+                    if config is not None:
+                        path.write_text(json.dumps(config))
+                    self.assertIsNone(hint.config()["nats_server"])
+                    with self.assertRaisesRegex(hint.HintError, "disabled"):
+                        network.remote("test", ["--status"])
+                run.assert_not_called()
+
+    def test_lost_mutation_reply_warns_without_retrying(self):
+        from agent_messenger import AgentMessengerError, RequestTimeout
+        for error in (RequestTimeout("timeout"), AgentMessengerError("publish failed")):
+            body = {"kind": "remote", "recipient": "hint_server_test", "argv": ["--fire", "once"],
+                    "config": {"nats_server": "nats://broker:4987"}, "deadline": time.monotonic() + 5}
+            with patch("nats_transport.NatsTransport"), patch("agent_messenger.AgentMessenger") as stub, \
+                    patch.object(network, "_emit") as emit:
+                stub.return_value.request.side_effect = error
+                self.assertEqual(network._client_worker(body), 1)
+                stub.return_value.request.assert_called_once()
+                warning = emit.call_args.args[0]["error"]
+                self.assertIn("may have taken effect", warning)
+                self.assertIn("not retried", warning)
+
+    def test_inbox_request_during_server_start_reaches_command_handler(self):
+        from agent_messenger import AgentMessenger
+        consumed, replied = threading.Event(), threading.Event()
+        replies, handlers = [], {}
+
+        class EarlyRequest(AgentMessenger):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self._enqueue_received(json.dumps({
+                    "type": "request", "sender": "client", "recipient": self.name,
+                    "request_id": "early", "payload": "hint --status", "timeout": 3,
+                }).encode())
+                if not consumed.wait(1):
+                    raise RuntimeError("inbox worker did not start")
+
+            def _receive(self, *args, **kwargs):
+                super()._receive(*args, **kwargs)
+                consumed.set()
+
+        def publish(topic, data, **kwargs):
+            replies.append(json.loads(data))
+            replied.set()
+
+        def stop_on_ready(event):
+            if event["event"] == "ready":
+                replied.wait(1)
+                handlers[network.signal.SIGTERM]()
+
+        with patch("hint_playback.SERVICE_MODE", False), \
+                patch.object(network.signal, "signal", side_effect=handlers.__setitem__), \
+                patch("nats_transport.NatsTransport") as transport, \
+                patch("agent_messenger.AgentMessenger", EarlyRequest), \
+                patch.object(network, "_emit", side_effect=stop_on_ready), \
+                patch.object(hint, "command_text", return_value="{}") as command:
+            transport.return_value.publish.side_effect = publish
+            transport.return_value.publish_live.side_effect = publish
+            self.assertEqual(network._server_worker({"nats_server": "nats://broker:4987"}), 0)
+            self.assertTrue(consumed.is_set())
+            self.assertTrue(replied.is_set(), "subscribed before registration and dropped the request")
+            command.assert_called_once_with("hint --status")
+            self.assertEqual([reply["request_id"] for reply in replies], ["early"])
+            self.assertEqual(transport.call_args.kwargs["ping_interval"], 5)
+            self.assertEqual(transport.call_args.kwargs["max_outstanding_pings"], 2)
+
     def test_discovery_keeps_reply_delivery_time_after_slow_connection(self):
         clock = [10.0]
         emitted = []
@@ -196,6 +334,15 @@ class NetworkTests(unittest.TestCase):
             self.assertLessEqual(json.loads(run.call_args.kwargs["input"])["config"]["discovery_timeout_seconds"], 1.1)
         self.assertEqual(config["discovery_timeout_seconds"], 300)
 
+    def test_supervisor_reads_error_from_already_exited_worker(self):
+        event = json.dumps({"event": "error", "error": "broker refused the connection"})
+        process = subprocess.Popen([sys.executable, "-c", f"print({event!r})"], stdout=subprocess.PIPE)
+        try:
+            process.wait(timeout=2)
+            self.assertEqual(network._supervise(process, threading.Event()), "broker refused the connection")
+        finally:
+            network._stop_process(process)
+
     def test_supervisor_reaps_unresponsive_worker_and_stops_promptly(self):
         process = subprocess.Popen([sys.executable, "-c", "import time;time.sleep(30)"],
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -210,10 +357,40 @@ class NetworkTests(unittest.TestCase):
         finally:
             network._stop_process(process)
 
+    def test_reconnecting_worker_reports_unavailable_without_being_restarted(self):
+        script = """
+import json,time
+for event in ({'event':'ready'}, {'event':'heartbeat','connected':False},
+              {'event':'heartbeat','connected':False}, {'event':'heartbeat','connected':True}):
+    print(json.dumps(event), flush=True)
+    time.sleep(0.02)
+time.sleep(10)
+"""
+        process = subprocess.Popen([sys.executable, "-u", "-c", script], stdout=subprocess.PIPE)
+        stop = threading.Event()
+        states = []
+
+        def record(state):
+            states.append(state)
+            if len(states) == 3:
+                stop.set()
+
+        try:
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(network._supervise(process, stop, record), "")
+            self.assertEqual(states, ["connected", "unavailable", "connected"])
+            self.assertIsNone(process.poll(), "Reconnect must keep the existing worker alive")
+            self.assertEqual(output.getvalue().count("connection lost"), 1)
+            self.assertEqual(output.getvalue().count("connection restored"), 1)
+        finally:
+            network._stop_process(process)
+
     def test_local_only_server_does_not_spawn_child(self):
         with patch.object(hint, "config", return_value={"nats_server": None}), \
                 patch.object(subprocess, "Popen", side_effect=AssertionError("worker started")):
-            network.serve(threading.Event())
+            states = []
+            network.serve(threading.Event(), states.append)
+            self.assertEqual(states, ["local-only"])
 
 
 class LiveNetworkTests(unittest.TestCase):
@@ -269,6 +446,85 @@ class LiveNetworkTests(unittest.TestCase):
         patcher = patch.object(hint, "config", return_value=self.config)
         patcher.start()
         self.addCleanup(patcher.stop)
+
+    def test_oversized_command_and_response_are_explicit_and_never_replayed(self):
+        self.config["request_timeout_seconds"] = 5
+        large = "x" * (1024 * 1024)
+        with self.assertRaisesRegex(hint.HintError, "too large.*Nothing was sent"):
+            network.remote("test", ["--fire", "--popup", large])
+        self.assertEqual(self.received, [])
+        ready = threading.Event()
+        handlers = {}
+
+        def observe(event):
+            if event["event"] == "ready":
+                ready.set()
+
+        with patch("hint_playback.SERVICE_MODE", False), \
+                patch.object(hint, "command_text", side_effect=[json.dumps({"result": large}), "{}"]) as run, \
+                patch.object(network, "server_name", return_value="hint_server_large"), \
+                patch.object(network, "_emit", observe), \
+                patch.object(network.signal, "signal", side_effect=handlers.__setitem__):
+            worker = threading.Thread(target=network._server_worker, args=(self.config,), daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(ready.wait(3))
+                reply = network.remote("large", ["--list"])
+                self.assertIn("response too large", reply["error"])
+                self.assertEqual(network.remote("large", ["--list"]), {})
+                self.assertEqual(run.call_count, 2)
+            finally:
+                handlers[network.signal.SIGTERM]()
+                worker.join(3)
+            self.assertFalse(worker.is_alive())
+
+    def test_slow_command_cannot_hide_peer_or_launch_an_expired_request(self):
+        import signal
+        from agent_messenger import RequestTimeout
+        entered, release, ready = threading.Event(), threading.Event(), threading.Event()
+        commands = []
+        handlers = {}
+
+        def command(text):
+            commands.append(text)
+            if text == "hint --status":
+                entered.set()
+                release.wait(5)
+            return "{}"
+
+        def observe(event):
+            if event["event"] == "ready":
+                ready.set()
+
+        with patch("hint_playback.SERVICE_MODE", False), patch.object(hint, "command_text", command), \
+                patch.object(network, "SERVER_COMMAND_BACKLOG", 1, create=True), \
+                patch.object(network, "server_name", return_value="hint_server_busy"), \
+                patch.object(network, "_emit", observe), \
+                patch.object(network.signal, "signal", side_effect=handlers.__setitem__):
+            worker = threading.Thread(target=network._server_worker, args=(self.config,), daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(ready.wait(3))
+                with network.ThreadPoolExecutor(max_workers=1) as pool:
+                    slow = pool.submit(self.responder.request, "hint_server_busy", "hint --status", timeout=5)
+                    try:
+                        self.assertTrue(entered.wait(1))
+                        with self.assertRaises(RequestTimeout):
+                            self.responder.request("hint_server_busy", "hint --fire expired", timeout=0.15)
+                        peers = self.responder.discover(timeout=0.3)
+                        self.assertIn("hint_server_busy", peers)
+                        full = self.responder.request("hint_server_busy", "hint --fire excess", timeout=1)
+                        self.assertIn("not run", json.loads(full)["error"])
+                    finally:
+                        release.set()
+                    self.assertEqual(slow.result(timeout=2), "{}")
+                self.assertEqual(self.responder.request("hint_server_busy", "hint --list", timeout=1), "{}")
+                self.assertEqual(commands, ["hint --status", "hint --list"])
+            finally:
+                release.set()
+                handlers[signal.SIGTERM]()
+                worker.join(3)
+            self.assertFalse(worker.is_alive())
 
     def test_live_remote_preserves_existing_command_string_and_json_response(self):
         self.assertEqual(network.remote("test", ["--list"]), self.reply)

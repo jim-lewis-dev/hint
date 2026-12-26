@@ -281,6 +281,34 @@ def _definitions(value, *, remote=False, display_times=None) -> str:
     ])
 
 
+def _check_result(result, args):
+    """An empty or unrelated reply cannot confirm a change or a running service."""
+    if args.status is not None:
+        if not isinstance(result.get("service"), str):
+            raise HintError("Invalid response to the HINT status request.")
+        return
+    if args.fire is not None:
+        name = result.get("signal") or result.get("name") or result.get("run")
+        if args.fire:
+            valid_name = name is None or name == args.fire
+        else:
+            valid_name = isinstance(name, str) and NAME.fullmatch(name)
+        valid = result.get("fired") is True and valid_name
+    elif args.remove is not None:
+        valid = isinstance(result.get("removed"), bool)
+    elif args.set_name is not None:
+        valid = (isinstance(result.get("definition"), dict) and isinstance(result.get("created"), bool)
+                 and isinstance(result.get("changed"), list))
+    elif any(getattr(args, key) is not None for key in ("pause", "resume", "stop")):
+        count = result.get("changed", result.get("count"))
+        valid = (type(count) is int and count >= 0) or isinstance(result.get("message"), str)
+    else:
+        return
+    if not valid:
+        raise HintError("Invalid response from HINT. The request may have taken effect. "
+                        "It was not retried. Check status before repeating it.")
+
+
 def render(result, args) -> str:
     if args.list and args.remote is True:
         return "\n\n".join(
@@ -295,6 +323,7 @@ def render(result, args) -> str:
         return "\n".join(_plain(name) for name in result) if result else prefix + "No HINT computers answered."
     if args.list or args.get is not None:
         return _plain(host) + "\n" + _definitions(result, remote=bool(args.remote))
+    _check_result(result, args)
     if args.set_name is not None:
         name = args.set_name
         entry = result["definition"]
@@ -315,19 +344,19 @@ def render(result, args) -> str:
         if "wake" in changed:
             fragments.append("wake enabled" if entry.get("wake") else "wake disabled")
         text = ("Created" if result.get("created") else "Updated") + f" '{name}'"
-        return prefix + text + (": " + "; ".join(fragments) if fragments else "") + "."
+        return prefix + _plain(text + (": " + "; ".join(fragments) if fragments else "") + ".")
     if args.remove is not None:
         text = f"Removed '{args.remove}'." if result.get("removed") else f"'{args.remove}' is already absent."
         count = result.get("active_count", 0)
         if count:
             text += f" Its {count} active {'run continues' if count == 1 else 'runs continue'}."
-        return prefix + text
+        return prefix + _plain(text)
     if args.fire is not None:
         name = result.get("signal") or result.get("name") or result.get("run")
         return prefix + (f"Fired '{args.fire}'." if args.fire else f"Fired {name}.")
     if args.status is not None:
-        lines = [_plain(result.get("host", host)), "Service: " + str(result.get("service", "running")),
-                 "Network: " + str(result.get("network", "unknown"))]
+        lines = [_plain(result.get("host", host)), "Service: " + _plain(result["service"]),
+                 "Network: " + _plain(result.get("network", "unknown"))]
         definitions = result.get("definitions", {})
         if definitions:
             lines += ["", _definitions(definitions, remote=bool(args.remote), display_times=result.get("display_times"))]
@@ -343,7 +372,7 @@ def render(result, args) -> str:
         if result.get("definitions_error"):
             lines.append("Saved actions unavailable: " + _plain(result["definitions_error"]))
         if result.get("message"):
-            lines.append(str(result["message"]))
+            lines.append(_plain(result["message"]))
         return "\n".join(lines)
     for operation, past in (("pause", "Paused"), ("resume", "Resumed"), ("stop", "Stopped")):
         name = getattr(args, operation)
@@ -355,8 +384,7 @@ def render(result, args) -> str:
         if operation == "stop" and result.get("pending"):
             past = "Stopping"
         failures = result.get("failed", [])
-        if isinstance(failures, int):
-            failures = ["operation failed"] * failures
+        failed_count = failures if isinstance(failures, int) else len(failures)
         already = result.get("already", 0)
         unsupported = result.get("unsupported", 0)
         if count and not (already or unsupported or failures):
@@ -369,13 +397,16 @@ def render(result, args) -> str:
             if unsupported:
                 parts.append(f"{unsupported} unsupported")
             if failures:
-                parts.append(f"{len(failures)} failed")
+                parts.append(f"{failed_count} failed")
             text = "; ".join(parts) + "."
         else:
             text = f"No {'paused' if operation == 'resume' else 'active'} runs of '{name}'."
-        for failure in failures:
-            text += "\n" + prefix + _plain(failure.get("reason", failure.get("error", failure)) if isinstance(failure, dict) else failure)
-        return prefix + text
+        details = [prefix + _plain(text)]
+        if isinstance(failures, list):
+            for failure in failures:
+                reason = failure.get("reason", failure.get("error", failure)) if isinstance(failure, dict) else failure
+                details.append(prefix + _plain(reason))
+        return "\n".join(details)
     return prefix + "Operation completed."
 
 
@@ -458,8 +489,9 @@ def main(argv: list[str] | None = None) -> int:
             for message in failures:
                 print(message, file=sys.stderr)
             return 1 if failures else 0
-        failed = isinstance(result, dict) and (isinstance(result.get("error"), str) or bool(result.get("failed"))
-                    or (bool(result.get("unsupported")) and not result.get("changed", result.get("count", 0))))
+        control = any(getattr(args, key) is not None for key in ("pause", "resume", "stop"))
+        failed = isinstance(result, dict) and (isinstance(result.get("error"), str)
+                    or (control and (result.get("failed") or result.get("unsupported"))))
         print(render(result, args), file=sys.stderr if failed else sys.stdout)
         return 1 if failed else 0
     except HintError as exc:

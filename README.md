@@ -214,11 +214,32 @@ All managed actions, including local ones, run from the receiving user's home
 directory. Use absolute paths or explicit `cd` commands when another working
 directory is needed.
 
-Discovery is a bounded live poll, not an inventory. A busy, reconnecting, or
-unreachable computer may not answer in time. Messages sent while a receiver
-is offline or asleep are not stored. A remote timeout may occur after an action
-has already launched; check status before repeating it. HINT does not blindly
-retry mutating requests.
+Discovery is a bounded live poll. A busy, reconnecting, or unreachable computer
+may miss it. Core NATS has no offline mailbox for these commands. A request
+already in transit can still arrive after a delay. HINT never automatically
+repeats a change after losing its reply. Check the receiving computer and the
+action's effects before deciding whether to repeat it.
+
+The local service stays running during a broker outage. Its network status
+changes to unavailable while reconnecting and returns to connected when the
+connection recovers. The receiver sends a broker ping every five seconds.
+A silent interruption can take about 10 to 15 seconds to detect, longer
+if the machine is suspended or under load. Check an individual receiver
+with `hint --status --remote HOST` before relying on a discovery result.
+
+The receiver processes commands in order while continuing to answer discovery.
+It accepts up to 16 waiting commands and rejects further requests when busy.
+Commands that expire in this queue are skipped. The sender includes the
+request expiry so an updated receiver can also discard commands delayed in
+transit. Keep both clocks synchronized. A slow receiver clock can allow
+late delivery, and a fast one can discard a valid request. Older peers may
+only measure the timeout from arrival. A timeout cannot undo an action
+that already started, and an empty status alone cannot rule out a late start.
+
+If the broker's message limit prevents a full response, check the result
+locally on the receiver. For a large list, try `hint --get NAME --remote HOST`.
+The service journal's listening line reports installed package versions and
+short Git revisions where available.
 
 Remote commands run as the receiving desktop user. Use a broker accessible only
 to trusted users and computers, with appropriate NATS authentication and network
@@ -372,10 +393,14 @@ can still check the service while actions are running.
 
 The new environment is prepared before stopping the working service. Activation
 is checked, and failed activation attempts restore the previous installation.
-HINT installs the dependency versions declared by the tested application
-revision, including its tested NATS Python client version. It does not upgrade
-the operating system or shared NATS server. Run `--ready` on each computer;
-pushing to GitHub does not update other installations automatically.
+Each explicit `--ready` with an up-to-date checkout also resolves the current
+Agent Messenger and NATS Transport default branches and the latest compatible
+stable Python client in a fresh environment. It compares the installed Git
+commits as well as version numbers. Matching dependencies leave the service
+running. A dependency change goes through the same idle check and activation
+as an application update. Failed preparation leaves the working service alone.
+This needs network access for a complete check. It does not update the broker,
+other machines or the desktop session at login.
 
 Keep the source checkout available: installation remembers its location. If it
 moves, run `./hint --ready` from the new location. For a source archive without
@@ -412,8 +437,9 @@ settings. For example:
 "nats_server": "nats://192.168.1.10:4222"
 ```
 
-Use your broker's address, or JSON `null` for local-only operation. Then restart
-the service; this ends its active runs:
+Use your broker's address, or JSON `null` for local-only operation. If the file
+or `nats_server` field is missing, HINT stays local and remote operations fail.
+Restart the service after a change. This ends its active runs.
 
 ```bash
 systemctl --user restart hint.service
@@ -513,6 +539,6 @@ desktop session, or firmware wake support works.
 HINT depends on Agent Messenger, which installs NATS transport and `nats-py`.
 It contains no copied implementations of those libraries. Dependency changes
 are reviewed with the application tests. See [pyproject.toml](pyproject.toml)
-for the exact dependency revision.
+for the installation source. The worker logs the versions it loaded on startup.
 
 MIT licensed; see [LICENSE](LICENSE).

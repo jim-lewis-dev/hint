@@ -5,6 +5,8 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import queue
+import re
 import select
 import signal
 import socket
@@ -14,12 +16,14 @@ import threading
 import time
 import uuid
 
-from hint_config import DEFAULTS, HintError, NAME, sanitize_error
+from hint_config import DEFAULTS, HintError, NAME, command_deadline, sanitize_error
 
 
 SERVER_START_TIMEOUT = 10.0
 SERVER_WATCHDOG_SECONDS = 3.0
 SERVER_RETRY_SECONDS = 1.0
+SERVER_PING_SECONDS = 5
+SERVER_COMMAND_BACKLOG = 16
 CLIENT_REPLY_SECONDS = 0.05
 _OUTPUT_LOCK = threading.Lock()
 
@@ -45,7 +49,6 @@ def _configured() -> dict:
 
 
 def hostname() -> str:
-    import re
     return re.sub(r"[^A-Za-z0-9_-]", "_", socket.gethostname()) or "computer"
 
 
@@ -66,39 +69,53 @@ def _timeout_message(arguments: dict) -> str:
     operation = argv[0].partition("=")[0] if argv else ""
     if operation in {"--get", "--list", "--status"}:
         return f"No reply from '{host}'. Check HINT on that computer."
-    return f"No reply from '{host}'. The request may have taken effect; it was not retried."
+    return (f"No reply from '{host}'. The request may have taken effect or could still run. "
+            "It was not retried. Check status before repeating it.")
 
 
 def _client_name() -> str:
     return f"hint_client_{uuid.uuid4().hex}"
 
 
-def _decode_worker(output: str):
+def _decode_worker(output: str, arguments: dict):
     try:
         envelope = json.loads(output)
-    except (ValueError, TypeError):
-        raise _error("invalid response from the HINT network worker") from None
-    if not isinstance(envelope, dict) or not isinstance(envelope.get("ok"), bool):
-        raise _error("invalid response from the HINT network worker")
+    except (ValueError, TypeError, RecursionError):
+        envelope = None
+    if (not isinstance(envelope, dict) or not isinstance(envelope.get("ok"), bool)
+            or (envelope["ok"] and "value" not in envelope)
+            or (not envelope["ok"] and not isinstance(envelope.get("error"), str))):
+        warning = " " + _timeout_message(arguments) if "recipient" in arguments else ""
+        raise _error("Invalid response from the HINT network worker." + warning)
     if not envelope["ok"]:
-        raise _error(_safe(envelope.get("error", "HINT network operation failed")))
-    return envelope.get("value")
+        raise _error(_safe(envelope["error"]))
+    return envelope["value"]
 
 
-def _run_client(kind: str, *, timeout: float | None = None, **arguments):
-    config = _configured()
+def _run_client(kind: str, *, timeout: float | None = None, config: dict | None = None,
+                deadline: float | None = None, **arguments):
+    if config is None:
+        config = _configured()
     if kind == "remote":
         allowance = float(config.get("request_timeout_seconds", 10))
     else:
         allowance = max(1.0, float(config.get("discovery_timeout_seconds", DEFAULTS["discovery_timeout_seconds"])) + 0.7)
     if timeout is not None:
-        allowance = min(allowance, max(0.05, timeout))
+        if not timeout > 0:
+            raise _error("HINT network operation timed out. Nothing was sent.")
+        allowance = min(allowance, timeout)
+    if kind == "discover" and timeout is not None:
         config = {**config, "discovery_timeout_seconds": min(
             float(config.get("discovery_timeout_seconds", DEFAULTS["discovery_timeout_seconds"])),
             max(0.05, allowance - 0.5)
         )}
-    body = {"kind": kind, "config": config,
-            "deadline": time.monotonic() + allowance, **arguments}
+    if deadline is None:
+        deadline = time.monotonic() + allowance
+    else:
+        allowance = min(allowance, deadline - time.monotonic())
+        if allowance <= 0:
+            raise _error("The remote check timed out. No changes were sent.")
+    body = {"kind": kind, "config": config, "deadline": deadline, **arguments}
     try:
         result = subprocess.run(
             [sys.executable, "-m", "hint_network", "--client-worker"],
@@ -111,27 +128,37 @@ def _run_client(kind: str, *, timeout: float | None = None, **arguments):
         if isinstance(output, bytes):
             output = output.decode(errors="replace")
         if output.strip():
-            return _decode_worker(output)
+            return _decode_worker(output, arguments)
         if kind == "remote":
             raise _error(_timeout_message(arguments)) from None
         raise _error("HINT discovery timed out; check the configured NATS server") from None
     if not result.stdout.strip():
+        if kind == "remote":
+            raise _error(_timeout_message(arguments))
         raise _error("HINT network operation failed; check the configured NATS server")
-    return _decode_worker(result.stdout)
+    return _decode_worker(result.stdout, arguments)
 
 
 def remote(recipient: str, argv: list[str], *, timeout: float | None = None) -> dict:
     """Execute one request, with no retry, and return its existing JSON reply."""
     target = _recipient(recipient)
     operation = argv[0].partition("=")[0] if argv else ""
+    settings = {}
     if operation == "--set":
         # An older peer accepts --set --action but replaces omitted settings.
         # Verify partial-update support before sending any mutation.
-        allowance = float(_configured().get("request_timeout_seconds", 10))
+        # Use the same broker even if the settings file changes mid-command.
+        config = _configured()
+        allowance = float(config.get("request_timeout_seconds", 10))
         if timeout is not None:
             allowance = min(allowance, timeout)
         deadline = time.monotonic() + allowance
-        status = _run_client("remote", recipient=target, argv=["--status"], timeout=allowance)
+        settings = {"config": config, "deadline": deadline}
+        status = _run_client("remote", recipient=target, argv=["--status"], timeout=allowance, **settings)
+        if isinstance(status, dict) and isinstance(status.get("error"), str):
+            reason = _safe(status["error"])
+            if "unrecognized argument" not in reason.lower():
+                return {"error": f"Could not check '{recipient}'. {reason} No changes were sent."}
         if (not isinstance(status, dict) or status.get("op") != "status"
                 or not isinstance(status.get("capabilities"), list)
                 or "partial-set" not in status["capabilities"]):
@@ -140,7 +167,7 @@ def remote(recipient: str, argv: list[str], *, timeout: float | None = None) -> 
         timeout = deadline - time.monotonic()
         if timeout <= 0:
             raise _error("The remote check timed out. No changes were sent.")
-    value = _run_client("remote", recipient=target, argv=argv, timeout=timeout)
+    value = _run_client("remote", recipient=target, argv=argv, timeout=timeout, **settings)
     if not isinstance(value, dict):
         raise _error("invalid response from the remote HINT server")
     if isinstance(value.get("error"), str):
@@ -224,8 +251,13 @@ def _emit(value: dict) -> None:
 
 def _client_worker(body: dict) -> int:
     import shlex
-    from agent_messenger import AgentMessenger
-    from nats_transport import NatsTransport
+
+    try:
+        from agent_messenger import AgentMessenger, MessageTooLarge, RequestTimeout
+        from nats_transport import NatsTransport
+    except ImportError:
+        _emit({"ok": False, "error": "HINT networking is missing or outdated. Run hint --ready. Nothing was sent."})
+        return 1
 
     messenger = None
     status = 1
@@ -241,12 +273,10 @@ def _client_worker(body: dict) -> int:
             operation_timeout=min(3.0, remaining), close_timeout=min(1.0, remaining),
         ))
         connected = True
-        remaining = body["deadline"] - time.monotonic()
-        if remaining <= 0:
-            raise _error("HINT network operation timed out")
         if body["kind"] == "discover":
             # Discovery waits out its whole window. Leave time to deliver the
             # collected names before the parent process enforces its deadline.
+            remaining = body["deadline"] - time.monotonic()
             window = min(float(config.get("discovery_timeout_seconds", DEFAULTS["discovery_timeout_seconds"])),
                          remaining - CLIENT_REPLY_SECONDS)
             if window <= 0:
@@ -254,17 +284,29 @@ def _client_worker(body: dict) -> int:
             value = sorted(name for name in messenger.discover(timeout=window)
                            if name.startswith("hint_server_") and NAME.fullmatch(name))
         else:
+            command = shlex.join(["hint", *body["argv"]])
+            now = time.time()
+            remaining = body["deadline"] - time.monotonic() - CLIENT_REPLY_SECONDS
+            if remaining <= 0:
+                raise _error("HINT network operation timed out. Nothing was sent.")
             sent = True
-            reply = messenger.request(body["recipient"],
-                                      shlex.join(["hint", *body["argv"]]), timeout=remaining)
+            reply = messenger.request(body["recipient"], command, timeout=remaining,
+                                      expires_at=now + remaining)
             value = json.loads(reply)
+            if not isinstance(value, dict):
+                raise _error("invalid response from the remote HINT server")
         _emit({"ok": True, "value": value})
         status = 0
     except Exception as error:
         if not connected:
             message = f"Could not connect to the NATS server: {_safe(error)}. Nothing was sent."
-        elif sent and isinstance(error, TimeoutError):
+        elif isinstance(error, MessageTooLarge):
+            message = f"HINT request too large. {_safe(error)}. Nothing was sent."
+        elif sent and isinstance(error, (RequestTimeout, TimeoutError)):
             message = _timeout_message(body)
+        elif sent:
+            # A failed publish or undecodable response is not proof of non-execution.
+            message = f"{_timeout_message(body)} {_safe(error)}"
         else:
             message = _safe(error)
         _emit({"ok": False, "error": message})
@@ -278,17 +320,44 @@ def _client_worker(body: dict) -> int:
 
 
 def _native_connection_closed(transport) -> bool:
-    # The pinned synchronous wrapper has no public health API. Keep its one
-    # implementation-specific check here; the supervising process also handles
-    # hangs or crashes independently of this check.
-    connection = getattr(transport, "_nc", None)
-    return bool(connection is not None and connection.is_closed)
+    return transport.is_closed
+
+
+def _stack_versions() -> str:
+    """Log installed versions and actual VCS revisions without repository URLs."""
+    from importlib import metadata
+    from pathlib import Path
+
+    labels = []
+    for name in ("human-interrupt", "agent-messenger", "nats-transport-wrapper", "nats-py"):
+        version = "unknown"
+        try:
+            package = metadata.distribution(name)
+            if re.fullmatch(r"[A-Za-z0-9._+!-]{1,80}", package.version or ""):
+                version = package.version
+            marker = Path(sys.prefix) / ".hint-revision"
+            if name == "human-interrupt" and marker.is_file():
+                commit = marker.read_text().strip()
+            else:
+                source = json.loads(package.read_text("direct_url.json") or "{}")
+                commit = source.get("vcs_info", {}).get("commit_id")
+            if isinstance(commit, str) and re.fullmatch(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?", commit):
+                version += "@" + commit[:12]
+        except Exception:
+            # Missing or malformed package metadata must not prevent startup.
+            pass
+        labels.append(f"{name}={version}")
+    return " ".join(labels)
 
 
 def _server_worker(config: dict) -> int:
     import hint_playback
-    from agent_messenger import AgentMessenger
-    from nats_transport import NatsTransport
+    try:
+        from agent_messenger import AgentMessenger, MessageTooLarge
+        from nats_transport import NatsTransport
+    except ImportError:
+        _emit({"event": "error", "error": "HINT networking is missing or outdated. Run hint --ready."})
+        return 1
 
     hint_playback.SERVICE_MODE = True
     stop = threading.Event()
@@ -300,32 +369,68 @@ def _server_worker(config: dict) -> int:
         transport = NatsTransport(config["nats_server"],
                                   connect_timeout=min(3.0, allowance),
                                   operation_timeout=min(3.0, allowance),
-                                  close_timeout=min(1.0, allowance))
-        messenger = AgentMessenger(server_name(), transport)
+                                  close_timeout=min(1.0, allowance),
+                                  ping_interval=SERVER_PING_SECONDS, max_outstanding_pings=2)
+        # Register before subscribing. The first request can arrive before
+        # the Messenger constructor returns, so start command dispatch later.
+        commands = queue.Queue(maxsize=SERVER_COMMAND_BACKLOG)
 
-        def receive(event: dict) -> None:
-            if event.get("type") != "in_request":
-                return
+        def respond(event, reply):
             try:
-                reply = _hint().command_text(str(event.get("payload", "")))
-            except Exception as error:
-                reply = json.dumps({"error": _safe(error)})
-            try:
-                messenger.respond(str(event["request_id"]), reply)
+                try:
+                    messenger.respond(event["request_id"], reply)
+                except MessageTooLarge:
+                    # No bytes were published. Return a short error without running the command again.
+                    messenger.respond(event["request_id"], json.dumps({
+                        "error": "HINT response too large for this broker. Check the result on the receiving computer."
+                    }))
             except Exception as error:
                 print(f"HINT response: {_safe(error)}", file=sys.stderr, flush=True)
 
-        messenger.listen(receive)
-        _emit({"event": "ready", "name": server_name()})
+        def receive(event):
+            if event.get("type") != "in_request" or stop.is_set():
+                return
+            try:
+                commands.put_nowait(event)
+            except queue.Full:
+                if messenger is not None:
+                    respond(event, json.dumps({"error": "HINT is busy. This command was not run."}))
+                else:
+                    print("HINT busy during startup. Command discarded.", file=sys.stderr, flush=True)
+
+        def dispatch():
+            # Preserve command order while Messenger answers discovery. Never
+            # start a command that expired while waiting behind another one.
+            while not stop.is_set():
+                try:
+                    event = commands.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if stop.is_set() or time.monotonic() >= event["deadline"]:
+                    continue
+                try:
+                    with command_deadline(event["deadline"]):
+                        reply = _hint().command_text(event["payload"])
+                except Exception as error:
+                    reply = json.dumps({"error": _safe(error)})
+                respond(event, reply)
+
+        messenger = AgentMessenger(server_name(), transport, on_event=receive)
+        dispatcher = threading.Thread(target=dispatch, name="hint-commands", daemon=True)
+        dispatcher.start()
+        _emit({"event": "ready", "name": server_name(), "versions": _stack_versions()})
         while not stop.wait(0.4):
+            if not dispatcher.is_alive():
+                raise _error("HINT command worker stopped; reconnecting")
             if _native_connection_closed(transport):
                 raise _error("NATS connection closed; reconnecting")
-            _emit({"event": "heartbeat"})
+            _emit({"event": "heartbeat", "connected": transport.is_connected})
         return 0
     except Exception as error:
         _emit({"event": "error", "error": _safe(error)})
         return 1
     finally:
+        stop.set()
         if messenger is not None:
             try:
                 messenger.close()
@@ -347,15 +452,17 @@ def _stop_process(process) -> None:
 
 def _supervise(process, stop: threading.Event, state_callback=None) -> str:
     ready = False
+    connected = False
     deadline = time.monotonic() + SERVER_START_TIMEOUT
     buffer = b""
     while not stop.is_set():
-        if process.poll() is not None:
-            return "NATS worker stopped; reconnecting"
         if time.monotonic() >= deadline:
             return "NATS worker timed out; reconnecting"
         readable, _, _ = select.select([process.stdout], [], [], 0.1)
         if not readable:
+            # An exited worker can still have a final diagnostic in its pipe.
+            if process.poll() is not None and not select.select([process.stdout], [], [], 0)[0]:
+                return "NATS worker stopped; reconnecting"
             continue
         chunk = os.read(process.stdout.fileno(), 65536)
         if not chunk:
@@ -375,12 +482,21 @@ def _supervise(process, stop: threading.Event, state_callback=None) -> str:
                 continue
             if event.get("event") == "ready":
                 ready = True
+                connected = True
                 deadline = time.monotonic() + SERVER_WATCHDOG_SECONDS
-                print(f"HINT listening on {hostname()}", flush=True)
+                versions = " " + event["versions"] if event.get("versions") else ""
+                print(f"HINT listening on {hostname()}{versions}", flush=True)
                 if state_callback is not None:
                     state_callback("connected")
             elif event.get("event") == "heartbeat" and ready:
                 deadline = time.monotonic() + SERVER_WATCHDOG_SECONDS
+                current = event.get("connected") is True
+                if current != connected:
+                    connected = current
+                    if state_callback is not None:
+                        state_callback("connected" if connected else "unavailable")
+                    print("HINT NATS: connection restored." if connected else
+                          "HINT NATS: connection lost; reconnecting.", flush=True)
             elif event.get("event") == "error":
                 return _safe(event.get("error", "NATS worker failed"))
     return ""
@@ -390,11 +506,13 @@ def serve(stop: threading.Event, state_callback=None) -> None:
     """Supervise the installed server; child requests call hint.command_text."""
     while not stop.is_set():
         process = None
+        local_only = False
         try:
             config = _hint().config()
-            if config.get("nats_server") is None:
+            local_only = config.get("nats_server") is None
+            if local_only:
                 if state_callback is not None:
-                    state_callback("disabled")
+                    state_callback("local-only")
                 return
             if state_callback is not None:
                 state_callback("connecting")
@@ -411,7 +529,7 @@ def serve(stop: threading.Event, state_callback=None) -> None:
             if not stop.is_set():
                 print(f"HINT NATS: {_safe(error)}", file=sys.stderr, flush=True)
         finally:
-            if state_callback is not None:
+            if state_callback is not None and not local_only:
                 state_callback("unavailable")
             if process is not None:
                 _stop_process(process)

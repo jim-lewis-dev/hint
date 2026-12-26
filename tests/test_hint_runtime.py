@@ -1,21 +1,75 @@
 """Managed action lifetimes and private IPC, isolated from desktop services."""
 from concurrent.futures import ThreadPoolExecutor
+import io
 import json
 import os
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from hint_config import HintError
-from hint_runtime import RunManager, RuntimeServer, request
+from hint_config import HintError, command_deadline
+from hint_runtime import RunManager, RuntimeServer, _ControlHandler, request
 
 
 class ClientTimeoutTests(unittest.TestCase):
+    def test_local_client_deadline_is_checked_by_service_before_dispatch(self):
+        with patch("hint_runtime.socket.socket") as factory, patch("hint_runtime.time") as clock:
+            clock.monotonic.return_value = 100
+            connection = factory.return_value.__enter__.return_value
+            connection.recv.return_value = b'{"ok":true,"value":{"fired":true}}\n'
+            request({"op": "fire", "action": "test"}, timeout=1, path="unused.sock")
+            raw = connection.sendall.call_args.args[0]
+            self.assertEqual(json.loads(raw)["deadline"], 101)
+        # Drive the actual stream handler without a desktop service or Unix socket.
+        handler = Mock()
+        handler.request.getsockopt.return_value = struct.pack("3i", os.getpid(), os.getuid(), os.getgid())
+        handler.server.manager.dispatch.return_value = {"fired": True}
+        handler.rfile = io.BytesIO(raw)
+        handler.wfile = io.BytesIO()
+        with patch("hint_config.time") as clock:
+            clock.monotonic.return_value = 102
+            _ControlHandler.handle(handler)
+        handler.server.manager.dispatch.assert_not_called()
+        self.assertIn("expired", json.loads(handler.wfile.getvalue())["error"])
+        handler.rfile = io.BytesIO(b'{"op":"fire","action":"legacy"}\n')
+        handler.wfile = io.BytesIO()
+        _ControlHandler.handle(handler)
+        handler.server.manager.dispatch.assert_called_once_with({"op": "fire", "action": "legacy"})
+        self.assertTrue(json.loads(handler.wfile.getvalue())["ok"])
+
+    def test_remote_worker_forwards_one_monotonic_deadline_to_its_local_service(self):
+        deadline = time.monotonic() + 1
+        with command_deadline(deadline), patch("hint_runtime.socket.socket") as factory:
+            connection = factory.return_value.__enter__.return_value
+            connection.recv.return_value = b'{"ok":true,"value":{"fired":true}}\n'
+            request({"op": "fire", "action": "test"}, path="unused.sock")
+            sent = json.loads(connection.sendall.call_args.args[0])
+            self.assertEqual(sent["deadline"], deadline)
+            self.assertTrue(all(0 < call.args[0] <= 1 for call in connection.settimeout.call_args_list))
+
+    def test_malformed_or_truncated_local_mutation_reply_is_ambiguous(self):
+        for response in (b"broken\n", b'{"ok":true}\n', b'{"ok":true,"value":{}'):
+            with self.subTest(response=response), patch("hint_runtime.socket.socket") as factory:
+                connection = factory.return_value.__enter__.return_value
+                connection.recv.side_effect = [response, b""]
+                with self.assertRaisesRegex(HintError, "may have taken effect"):
+                    request({"op": "fire", "action": "test"}, path="unused.sock")
+                connection.sendall.assert_called_once()
+
+    def test_expiry_during_socket_connect_prevents_send(self):
+        with patch("hint_runtime.socket.socket") as factory, patch("hint_runtime.time") as clock:
+            clock.monotonic.side_effect = [100, 100, 102]
+            connection = factory.return_value.__enter__.return_value
+            with self.assertRaises(HintError):
+                request({"op": "fire", "action": "test"}, timeout=1, path="unused.sock")
+            connection.sendall.assert_not_called()
+
     def test_socket_timeouts_report_uncertainty_without_retrying_mutations(self):
         # socket.timeout is a distinct exception on Python 3.8. Exercise it even
         # on systems where the real Unix-socket integration test cannot run.
@@ -137,6 +191,28 @@ class RuntimeTests(unittest.TestCase):
             with self.subTest(body=body), self.assertRaises(HintError):
                 self.manager.dispatch(body)
         self.assertEqual(self.actions, [])
+
+    def test_expired_saved_action_cannot_launch_after_slow_lookup(self):
+        with patch("hint_config.time") as clock:
+            clock.monotonic.side_effect = [100, 102]
+            with command_deadline(101), self.assertRaisesRegex(HintError, "expired"):
+                self.manager.dispatch({"op": "fire", "name": "stretch"})
+        self.assertEqual(self.actions, [])
+        self.assertTrue(self.manager.dispatch({"op": "fire", "name": "stretch"})["fired"])
+
+    def test_expiry_during_path_probe_cancels_before_spawn(self):
+        def delayed_launch(action, *, environment, cancelled):
+            clock.monotonic.return_value = 102
+            cancelled()
+            self.fail("expired action passed the launch check")
+
+        manager = RunManager()
+        self.addCleanup(manager.close)
+        with patch("hint_config.time") as clock, patch("hint_playback.launch", delayed_launch):
+            clock.monotonic.return_value = 100
+            with command_deadline(101), self.assertRaisesRegex(HintError, "expired"):
+                manager.start(None, "test")
+        self.assertEqual(manager.status()["active_count"], 0)
 
     def test_simultaneous_fires_receive_distinct_temporary_names(self):
         with ThreadPoolExecutor(max_workers=8) as executor:

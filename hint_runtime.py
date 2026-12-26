@@ -22,7 +22,7 @@ import threading
 import time
 import uuid
 
-from hint_config import DATA_DIR, HintError, NAME, sanitize_error
+from hint_config import DATA_DIR, HintError, NAME, check_deadline, command_deadline, sanitize_error
 
 
 MAX_MESSAGE = 1024 * 1024
@@ -121,6 +121,7 @@ class RunManager:
     def start(self, name: str | None, action: str | None = None, *, popup: str | None = None) -> dict:
         with self._lock:
             self._refresh()
+            check_deadline()
             if self._closed:
                 raise HintError("HINT service is stopping. Run hint --ready.")
             if self._updating():
@@ -168,6 +169,7 @@ class RunManager:
 
         def cancelled_before_spawn():
             with self._lock:
+                check_deadline()
                 return self._closed or run["_cancelled"]
 
         try:
@@ -304,6 +306,7 @@ class RunManager:
             definitions = self._definitions()
         with self._lock:
             self._refresh()
+            check_deadline()
             selected = [run for run in self._active if run["name"] == name]
             if not selected and name not in definitions and not any(
                 run["name"] == name for run in self._recent
@@ -489,7 +492,9 @@ class _ControlHandler(socketserver.StreamRequestHandler):
             if len(raw) > MAX_MESSAGE or not raw.endswith(b"\n"):
                 raise HintError("Invalid or oversized HINT control request.")
             body = json.loads(raw)
-            response = {"ok": True, "value": self.server.manager.dispatch(body)}
+            deadline = body.pop("deadline", None) if isinstance(body, dict) else None
+            with command_deadline(deadline):
+                response = {"ok": True, "value": self.server.manager.dispatch(body)}
         except Exception as error:
             response = {"ok": False, "error": sanitize_error(error)}
         try:
@@ -578,15 +583,27 @@ def request(body: dict, timeout=10, *, path=None) -> dict:
     address = Path(path) if path is not None else runtime_path()
     if type(timeout) not in (int, float) or not 0 < timeout <= 300:
         raise HintError("Invalid HINT request timeout.")
+    deadline = time.monotonic() + timeout
+    remote_deadline = check_deadline()
+    if remote_deadline is not None:
+        deadline = min(deadline, remote_deadline)
+    if remote_deadline is not None or body.get("op") in {"fire", "pause", "resume", "stop"}:
+        body = {**body, "deadline": deadline}
     raw = json.dumps(body, separators=(",", ":")).encode() + b"\n"
     if len(raw) > MAX_MESSAGE:
         raise HintError("HINT control request is too large.")
     sent = False
-    deadline = time.monotonic() + timeout
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-            connection.settimeout(timeout)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise HintError("HINT request timed out. Nothing was sent.")
+            connection.settimeout(remaining)
             connection.connect(str(address))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise HintError("HINT service connection timed out. Nothing was sent.")
+            connection.settimeout(remaining)
             sent = True
             connection.sendall(raw)
             received = bytearray()
@@ -600,7 +617,7 @@ def request(body: dict, timeout=10, *, path=None) -> dict:
                     raise ConnectionError("HINT service closed its response.")
                 received.extend(chunk)
                 if len(received) > MAX_MESSAGE:
-                    raise HintError("HINT response is too large.")
+                    raise ValueError("HINT response is too large.")
         response = json.loads(received.split(b"\n", 1)[0])
         if not isinstance(response, dict) or not isinstance(response.get("ok"), bool):
             raise ValueError
@@ -616,5 +633,8 @@ def request(body: dict, timeout=10, *, path=None) -> dict:
         if sent and body.get("op") not in {"status"}:
             raise HintError("No reply from the HINT service. The request may have taken effect; it was not retried.") from None
         raise HintError("No reply from the HINT service. Run hint --ready.") from None
-    except (ValueError, UnicodeError):
+    except (ValueError, UnicodeError, RecursionError):
+        if sent and body.get("op") != "status":
+            raise HintError("Invalid reply from the HINT service. The request may have taken effect. "
+                            "It was not retried. Check status before repeating it.") from None
         raise HintError("Invalid response from the HINT service.") from None

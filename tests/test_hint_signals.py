@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import hint_signals as signals
+from hint_config import command_deadline
 import rtc_helper
 
 
@@ -51,6 +52,30 @@ class SignalTests(unittest.TestCase):
 
     def rtc_arguments(self):
         return [call.args[0][-1] for call in self.rtc.call_args_list]
+
+    def test_expired_remote_edits_do_not_wait_behind_a_locked_table_or_change_it(self):
+        signals.set_signal("bell", "old")
+        with signals.locked() as lock:
+            release = threading.Timer(2, lock.close)  # bound the test even with a blocking flock
+            release.start()
+            try:
+                with command_deadline(time.monotonic() + 0.05), self.assertRaisesRegex(signals.HintError, "expired"):
+                    signals.remove_signal("bell")
+            finally:
+                release.cancel()
+        self.assertEqual(signals.get_signal("bell")["bell"]["action"], "old")
+        with patch("hint_config.time") as clock, patch.object(signals, "read_table") as read:
+            clock.monotonic.return_value = 100
+
+            def slow_read():
+                clock.monotonic.return_value = 102
+                return {"bell": {"action": "old"}}
+
+            read.side_effect = slow_read
+            with command_deadline(101), self.assertRaisesRegex(signals.HintError, "expired"):
+                signals.set_signal("bell", "new")
+        self.assertEqual(signals.get_signal("bell")["bell"]["action"], "old")
+        self.rtc.assert_not_called()
 
     def test_ordinary_signals_and_empty_startup_never_require_rtc(self):
         signals.arm_wake()
