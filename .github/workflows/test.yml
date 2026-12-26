@@ -15,6 +15,22 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: sudo apt-get update && sudo apt-get install -y nats-server mpv xvfb python3-gi gir1.2-gtk-3.0 gir1.2-gtk-4.0
+      - name: Test the latest stable NATS server on Python 3.12
+        if: matrix.python == '3.12'
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://api.github.com/repos/nats-io/nats-server/releases/latest -o broker.json
+          version=$(jq -er '.tag_name | select(test("^v[0-9]+[.][0-9]+[.][0-9]+$"))' broker.json)
+          name="nats-server-$version-linux-amd64"
+          digest=$(jq -er --arg file "$name.tar.gz" '.assets[] | select(.name == $file) | .digest' broker.json)
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          curl -fsSL --retry 3 "https://github.com/nats-io/nats-server/releases/download/$version/$name.tar.gz" -o broker.tar.gz
+          printf '%s  broker.tar.gz\n' "${digest#sha256:}" | sha256sum --check
+          tar -xOzf broker.tar.gz "$name/nats-server" > nats-server
+          chmod 755 nats-server
+          ./nats-server --version
+          echo "NATS_SERVER_BIN=$RUNNER_TEMP/nats-server" >> "$GITHUB_ENV"
       - run: python -m pip install .
       - run: xvfb-run -a python -m unittest discover -s tests -v
         env:
