@@ -291,16 +291,21 @@ def _runtime(python, body, timeout=5, process_timeout=None):
     return json.loads(result.stdout)
 
 
+def _service_active():
+    """Only an inactive or absent unit can safely skip the update gate."""
+    state = _service('is-active', '--quiet', 'hint.service', check=False, capture=True).returncode
+    if state in (3, 4):
+        return False
+    if state:
+        raise ReadyError('Could not check the HINT service state. Run systemctl --user status hint.service before updating.')
+    return True
+
+
 def _preflight_update(paths):
     """Read the existing service before preparing an update; do not reserve it."""
     environment = _owned_environment(paths.environment, paths)
-    if environment is None:
+    if environment is None or not _service_active():
         return
-    state = _service('is-active', '--quiet', 'hint.service', check=False, capture=True).returncode
-    if state in (3, 4):
-        return
-    if state:
-        raise ReadyError('Could not check the HINT service state. Run systemctl --user status hint.service before updating.')
     try:
         status = _runtime(environment / 'bin/python', {'op': 'status'}, timeout=3)
     except (ReadyError, OSError, ValueError, subprocess.TimeoutExpired):
@@ -496,7 +501,10 @@ def install(source, args, paths=None, *, check_dependencies=False):
                     current = _installed_stack(paths.environment / 'bin/python')
                 except (ReadyError, OSError, subprocess.TimeoutExpired):
                     current = None
-                if candidate and current == candidate:
+                # A newly selected broker must be saved and loaded by the
+                # service even if the installed packages already match.
+                missing_config = not paths.config.is_file()
+                if candidate and current == candidate and not missing_config:
                     _validate_signals(python, table)
                     shutil.rmtree(stage)
                     print('HINT and its dependencies are up to date.')
@@ -505,7 +513,7 @@ def install(source, args, paths=None, *, check_dependencies=False):
                     result = session(paths)
                     _ready_message(paths, result)
                     return result
-                print('HINT dependencies changed.', flush=True)
+                print('Restoring HINT settings.' if missing_config else 'HINT dependencies changed.', flush=True)
                 _preflight_update(paths)
             _validate_signals(python, table)
             _run([stage / 'bin/hint', '--help'], capture=True, timeout=10)
@@ -517,7 +525,7 @@ def install(source, args, paths=None, *, check_dependencies=False):
             wake_marker = paths.app / 'wake-access'
             if args.enable_wake or any(entry.get('wake') for entry in table.values()) or wake_marker.exists():
                 _wake_support(source, paths)
-            active = _service('is-active', '--quiet', 'hint.service', check=False).returncode == 0
+            active = _service_active()
             enabled = _service('is-enabled', '--quiet', 'hint.service', check=False).returncode == 0
             if active:
                 # An unresponsive service is not permission to interrupt its work.

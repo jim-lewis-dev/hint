@@ -514,6 +514,26 @@ class InstallTests(unittest.TestCase):
         self.assertTrue(self.active)
         self.assertEqual(self.calls, [])
 
+    def test_final_service_state_failure_cannot_bypass_the_update_gate(self):
+        self.install()
+        old = self.paths.environment.resolve()
+        self.calls.clear()
+
+        def fail_second_probe(argv, **kwargs):
+            result = self.run_tool(argv, **kwargs)
+            if 'is-active' in argv and sum('is-active' in call for call in self.calls) == 2:
+                self.busy = 1
+                return subprocess.CompletedProcess(argv, 1, '', 'Failed to connect to bus')
+            return result
+
+        with patch('hint_ready._run', side_effect=fail_second_probe), \
+                self.assertRaisesRegex(ReadyError, 'Could not check the HINT service state'):
+            self.install()
+        self.assertTrue(self.active)
+        self.assertEqual(self.paths.environment.resolve(), old)
+        self.assertEqual(list(self.paths.app.glob('env-*')), [old])
+        self.assertFalse(any('stop' in call or 'restart' in call for call in self.calls))
+
     def test_flat_managed_environment_restores_exact_path_after_failed_activation(self):
         self.paths.environment.mkdir(parents=True)
         (self.paths.environment / '.hint-owned').write_text('HINT managed environment\n')
@@ -691,6 +711,38 @@ class InstallTests(unittest.TestCase):
         self.assertFalse(any(call[0] == 'sudo' or 'stop' in call or 'restart' in call or 'prepare_update' in call
                              for call in self.calls))
         self.assertIn('up to date', self.output.getvalue())
+
+    def test_same_stack_restores_missing_configuration_before_activation(self):
+        self.install()
+        for active in (False, True):
+            with self.subTest(active=active), patch('hint_ready._installed_stack', return_value='same'):
+                self.paths.config.unlink()
+                self.active = active
+                self.calls.clear()
+                args = options()
+                args.server = 'broker:4987'
+                hint_ready.install(self.source, args, self.paths, check_dependencies=True)
+                self.assertEqual(json.loads(self.paths.config.read_text())['nats_server'], 'nats://broker:4987')
+                self.assertEqual(self.paths.config.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(any('prepare_update' in call for call in self.calls), active)
+                self.assertIn(['systemctl', '--user', 'restart', 'hint.service'], self.calls)
+                self.assertTrue(self.active)
+
+    def test_missing_configuration_never_interrupts_active_runs_on_matching_stack(self):
+        self.install()
+        old = self.paths.environment.resolve()
+        self.paths.config.unlink()
+        self.busy = 1
+        self.calls.clear()
+        args = options()
+        args.local = True
+        with patch('hint_ready._installed_stack', return_value='same'), \
+                self.assertRaisesRegex(ReadyError, 'Finish or stop'):
+            hint_ready.install(self.source, args, self.paths, check_dependencies=True)
+        self.assertTrue(self.active)
+        self.assertFalse(self.paths.config.exists())
+        self.assertEqual(list(self.paths.app.glob('env-*')), [old])
+        self.assertFalse(any('stop' in call or 'restart' in call for call in self.calls))
 
     def test_same_version_changed_dependency_commit_activates_checked_environment(self):
         self.install()
