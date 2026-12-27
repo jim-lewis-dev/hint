@@ -411,6 +411,21 @@ moves, run `./hint --ready` from the new location. For a source archive without
 Git history, replace it with current source and run `./hint --ready` there.
 An older peer may require updating before it supports a newly added operation.
 
+### Update from an already delivered checkout
+
+For a clean Git checkout delivered by a deployment tool, run
+`python3 -EsB sync_update.py` in the checkout. This updates an existing
+running user service and makes that checkout its source. No Git upstream,
+sudo or system package installation is required. Python dependencies still
+need network access. Review any local changes before switching sources.
+Use the ordinary local setup for first installation or a new wake helper.
+
+The installer checks for active runs before staging and again before the
+switch. It rejects a changed revision. For networked installations it
+requires the replacement worker to connect and report the staged versions
+within the startup window. A failed check restores the previous installation.
+A source delivery alone cannot activate an installed Python environment.
+
 ## Configuration and files
 
 | File | Purpose |

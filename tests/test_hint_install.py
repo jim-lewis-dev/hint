@@ -210,6 +210,67 @@ class InstallTests(unittest.TestCase):
         self.assertNotIn(['systemctl', '--user', 'stop', 'hint.service'], self.calls)
         self.assertTrue(any(call[-1] == 'cancel_update' for call in self.calls))
 
+    def managed_update(self):
+        return hint_ready.install(self.source, options(), self.paths, managed=True)
+
+    def test_managed_update_requires_a_running_install_and_does_not_use_sudo(self):
+        with self.assertRaisesRegex(ReadyError, 'running HINT'):
+            self.managed_update()
+        self.install()
+        self.calls.clear()
+        with patch('hint_ready._checkout_revision', return_value='a' * 40):
+            self.active = False
+            with self.assertRaisesRegex(ReadyError, 'running HINT'):
+                self.managed_update()
+            self.active = True
+            self.busy = 1
+            with self.assertRaisesRegex(ReadyError, 'active runs'):
+                self.managed_update()
+            self.busy = 0
+            self.managed_update()
+        self.assertFalse(any(c[0] == 'sudo' or 'fetch' in c for c in self.calls))
+        self.assertEqual((self.paths.environment / '.hint-revision').read_text().strip(), 'a' * 40)
+
+    def test_managed_update_rejects_moving_checkout_or_new_wake_helper(self):
+        self.install()
+        old = self.paths.environment.resolve()
+        self.calls.clear()
+        with patch('hint_ready._checkout_revision', side_effect=['a'*40, 'b'*40]), \
+                self.assertRaisesRegex(ReadyError, 'source changed'):
+            self.managed_update()
+        (self.paths.app / 'wake-access').write_text('fixture')
+        with patch('hint_ready._checkout_revision', return_value='a'*40), \
+                patch.object(Path, 'is_file', autospec=True,
+                side_effect=lambda path, original=Path.is_file: False if path.name == 'hint-rtc' else original(path)), \
+                self.assertRaisesRegex(ReadyError, 'Wake support'):
+            self.managed_update()
+        self.assertEqual(self.paths.environment.resolve(), old)
+        self.assertFalse(any(c[0] == 'sudo' or 'stop' in c for c in self.calls))
+
+    def test_managed_network_update_checks_live_worker_and_rolls_back_mismatch(self):
+        self.install(local=False, server='nats://beacon:4222')
+        old = self.paths.environment.resolve()
+        self.calls.clear()
+        expected = 'human-interrupt=0.1.8@aaaaaaaaaaaa nats-py=2.17.0'
+        def runner(args, **kwargs):
+            if '_stack_versions()' in str(args[-1]):
+                return subprocess.CompletedProcess(args, 0, expected, '')
+            return self.run_tool(args, **kwargs)
+        with patch('hint_ready._checkout_revision', return_value='a'*40), \
+                patch('hint_ready._run', side_effect=runner):
+            with self.assertRaisesRegex(ReadyError, 'network worker'):
+                self.managed_update()
+            self.assertEqual(self.paths.environment.resolve(), old)
+            self.assertTrue(self.active)
+            with patch('hint_ready._wait_running', return_value={
+                    'service': 'running', 'network': 'connected', 'network_versions': expected}):
+                self.assertEqual(self.managed_update()['network_versions'], expected)
+            self.assertNotEqual(self.paths.environment.resolve(), old)
+        self.assertFalse(any(c[0] == 'sudo' for c in self.calls))
+        with self.assertRaisesRegex(ReadyError, 'network worker'):
+            hint_ready._verify_worker(None, {'network': 'unavailable', 'network_versions': expected},
+                                      expected, timeout=0)
+
     def test_update_prepares_before_stop_preserves_data_and_removes_old_environment(self):
         self.install()
         old = self.paths.environment.resolve()

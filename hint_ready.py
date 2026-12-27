@@ -452,7 +452,25 @@ print(json.dumps([sys.version_info[:2], packages], sort_keys=True))
     return _run([python, '-I', '-c', script], capture=True, timeout=20).stdout.strip()
 
 
-def install(source, args, paths=None, *, check_dependencies=False):
+def _checkout_revision(source):
+    revision = _source_revision(source)
+    if not revision or _run(['git', '-C', source, 'status', '--porcelain'], capture=True).stdout.strip():
+        raise ReadyError('A clean Git checkout is required for a managed HINT update.')
+    return revision
+
+
+def _verify_worker(python, status, expected, timeout=12):
+    """Require the new worker to reach the broker and report the staged packages."""
+    deadline = time.monotonic() + timeout
+    while status.get('network') != 'connected' and time.monotonic() < deadline:
+        time.sleep(0.2)
+        status = _runtime(python, {'op': 'status'}, timeout=2)
+    if status.get('network') != 'connected' or not expected or status.get('network_versions') != expected:
+        raise ReadyError('The running HINT network worker could not confirm the staged versions and connection.')
+    return status
+
+
+def install(source, args, paths=None, *, check_dependencies=False, managed=False):
     paths = paths or Paths.current()
     if os.geteuid() == 0:
         raise ReadyError('Run this as your normal desktop user, without sudo.')
@@ -461,15 +479,23 @@ def install(source, args, paths=None, *, check_dependencies=False):
         if not (source / item).is_file():
             raise ReadyError(f'Missing installation file: {item}')
     _check_ownership(paths)
+    if managed and (check_dependencies or not paths.config.is_file()):
+        raise ReadyError('A running HINT installation with existing settings is required.')
     _desktop_entry(paths)
     configuration, table = _configuration(paths, args)
     with install_lock(paths):
         _check_ownership(paths)
+        if managed:
+            if not (_owned_environment(paths.environment, paths) and paths.config.is_file()
+                    and paths.service.is_file() and _service_active()):
+                raise ReadyError('A running HINT installation is required. Run hint --ready locally first.')
+            expected_revision = _checkout_revision(source)
         if check_dependencies:
             print('Checking HINT dependencies...', flush=True)
         else:
             _preflight_update(paths)
             print('Installing HINT...', flush=True)
+        if not check_dependencies and not managed:
             _run(['sudo', 'apt-get', 'update'], timeout=600)
             _run(['sudo', 'apt-get', 'install', '-y', 'python3-venv', 'python3-gi',
                   'gir1.2-gtk-3.0', 'mpv', 'xdg-utils', 'bash-completion', 'git'], timeout=600)
@@ -519,12 +545,26 @@ def install(source, args, paths=None, *, check_dependencies=False):
             _run([stage / 'bin/hint', '--help'], capture=True, timeout=10)
             _run([python, '-I', '-c', 'import hint, hint_runtime, hint_playback, hint_network, hint_completion'], timeout=10)
             _run(['/usr/bin/python3', '-c', "import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk"], timeout=10)
-            revision = _source_revision(source)
+            revision = _checkout_revision(source) if managed else _source_revision(source)
+            if managed and revision != expected_revision:
+                raise ReadyError('HINT source changed during preparation.')
             if revision:
                 (stage / '.hint-revision').write_text(revision + '\n')
+            if managed and configuration['nats_server'] is not None:
+                expected_versions = _run(
+                    [python, '-I', '-c', 'from hint_network import _stack_versions; print(_stack_versions())'],
+                    capture=True, timeout=10).stdout.strip()
+                if not expected_versions or 'unknown' in expected_versions:
+                    raise ReadyError('Cannot confirm the staged HINT package versions.')
             wake_marker = paths.app / 'wake-access'
             if args.enable_wake or any(entry.get('wake') for entry in table.values()) or wake_marker.exists():
-                _wake_support(source, paths)
+                if managed:
+                    helper = Path('/usr/local/sbin/hint-rtc')
+                    if (not wake_marker.is_file() or not helper.is_file()
+                            or helper.read_bytes() != (source / 'rtc_helper.py').read_bytes()):
+                        raise ReadyError('Wake support needs a local hint --ready update.')
+                else:
+                    _wake_support(source, paths)
             active = _service_active()
             enabled = _service('is-enabled', '--quiet', 'hint.service', check=False).returncode == 0
             if active:
@@ -536,6 +576,8 @@ def install(source, args, paths=None, *, check_dependencies=False):
                                      if count else 'Another HINT update is already in progress.')
             configuration, table = _configuration(paths, args, prepared=configuration)
             _validate_signals(python, table)
+            if managed and (not active or _checkout_revision(source) != expected_revision):
+                raise ReadyError('The HINT service or source changed before activation.')
             for parent in (paths.command.parent, paths.service.parent, paths.completion.parent, paths.autostart.parent):
                 parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             _create_json(paths.config, configuration)
@@ -561,6 +603,8 @@ def install(source, args, paths=None, *, check_dependencies=False):
             _service('enable', 'hint.service')
             _service('restart', 'hint.service')
             status = _wait_running(python)
+            if managed and configuration['nats_server'] is not None:
+                status = _verify_worker(python, status, expected_versions)
             committed = True
             _ready_message(paths, status)
             old_delete = old_moved or old

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "human-interrupt"
-version = "0.1.8"
+version = "0.1.9"
 description = "Launch reminders, media, messages and commands locally, remotely or on a schedule"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -45,7 +45,7 @@ only-include = [
 
 [tool.hatch.build.targets.sdist]
 include = [
-  "/hint", "/hint*.py", "/rtc_helper.py", "/install.sh", "/uninstall.sh",
+  "/hint", "/hint*.py", "/sync_update.py", "/rtc_helper.py", "/install.sh", "/uninstall.sh",
   "/config.example.json", "/hint.service", "/completions/*.bash",
   "/tests/*.py", "/docs/*.md", "/.github/workflows/*.yml",
   "/LICENSE", "/README.md", "/pyproject.toml",
