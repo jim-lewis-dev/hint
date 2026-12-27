@@ -22,7 +22,7 @@ and [NATS transport](https://github.com/jim-lewis-dev/nats_transport). There is
 no JetStream or offline message queue. Local use needs no NATS broker.
 
 [Install](#install-once-on-each-computer) | [Examples](#ready-set-fire) |
-[Remote use](#remote-use) | [Actions](#actions-and-controls) |
+[Terminal output](#terminal-output) | [Remote use](#remote-use) | [Actions](#actions-and-controls) |
 [Settings](#configuration-and-files) | [Troubleshooting](#troubleshooting-and-removal)
 
 ## Install once on each computer
@@ -135,6 +135,7 @@ removing the schedule. Neither command stops an active run.
 | `hint --get NAME` | Show one saved definition |
 | `hint --list` | Show all saved definitions |
 | `hint --list --remote` | Show local and discovered computers' definitions, grouped by hostname |
+| `hint --run COMMAND [--timeout SECONDS]` | Wait for a shell command and return its output and exit status |
 | `hint --fire NAME` | Launch another run of a saved action |
 | `hint --fire --action STRING` | Launch an action without saving a definition |
 | `hint --fire --popup TEXT` | Display a popup without saving a definition |
@@ -173,6 +174,38 @@ status rather than an old remembered temporary name after a restart.
 The terminal shows readable results, tables, and errors. Messages between HINT
 computers remain JSON. Completion is quiet when no candidates are available.
 
+## Terminal output
+
+Use `--run` for a one-time command. The first example prints project status
+from `beacon` in your terminal. The second saves its disk report locally.
+
+```bash
+hint --remote beacon --run 'sync-subset status --no-watch'
+hint --remote beacon --run 'df -h "$HOME"' > disk-report.txt
+```
+
+Single quotes let the receiving shell expand `$HOME`. HINT runs `/bin/sh -c`
+as the receiving user in their home directory with `~/.local/bin` on `PATH`.
+Standard input reads as empty. Choose commands that need no interactive prompts.
+For a local check, `hint --run 'hostname -s'` needs only the local HINT service.
+
+Remote use of `--run` requires HINT 0.2.0 or later on the sender, named
+receiver and coordinator, with sync-subset 1.2.6 or later paired on all three.
+The sender must be an authorized updater publisher. Use a private, trusted
+NATS broker. Signatures authenticate the exchange. Keep secrets out of
+commands and output, since the broker carries both and your shell may keep
+the command in history.
+
+When the command finishes, HINT returns stdout and stderr separately and
+exits with the command's status. HINT escapes control sequences on a terminal
+and preserves raw bytes in redirected streams. HINT keeps output out of run
+history. The default time limit is 30 seconds. Use `--timeout 90` for a longer
+check (1 to 290 whole seconds). HINT warns and returns 124 on timeout or 125
+if the combined output exceeds 384 KiB. Narrow large reports on the receiver,
+for example with `--run 'journalctl --user -u hint.service -n 30 --no-pager'`.
+A lost reply leaves the outcome uncertain. HINT never retries a command
+automatically.
+
 ## Remote use
 
 Give computers distinct hostnames and run one HINT service per hostname on a
@@ -188,8 +221,8 @@ hint --stop stretch --remote beacon
 hint --fire --popup 'Dinner is ready!' --remote beacon
 ```
 
-Replace `beacon` with a hostname returned by discovery. Every installed computer
-can send and receive. The receiver must be awake, connected, and running HINT.
+Replace `beacon` with a hostname returned by discovery. Each receiving computer
+must be awake, connected, and running HINT.
 You can type a known hostname directly even if discovery did not list it.
 `--ready` prepares the local computer; it does not remotely upgrade peers.
 All participating computers must already be configured to use the same broker.
@@ -227,7 +260,7 @@ A silent interruption can take about 10 to 15 seconds to detect, longer
 if the machine is suspended or under load. Check an individual receiver
 with `hint --status --remote HOST` before relying on a discovery result.
 
-The receiver processes commands in order while continuing to answer discovery.
+The receiver processes ordinary action requests in order while answering discovery.
 It accepts up to 16 waiting commands and rejects further requests when busy.
 Commands that expire in this queue are skipped. The sender includes the
 request expiry so an updated receiver can also discard commands delayed in
@@ -469,7 +502,8 @@ Editing that example or the source file `hint_config.py` does not change the
 installed service's saved configuration. Setup flags choose the initial
 configuration; later `--ready` updates preserve it.
 
-`request_timeout_seconds` bounds a remote operation. Discovery uses its response
+`request_timeout_seconds` bounds ordinary remote requests. Use `--timeout`
+for a command started with `--run`. Discovery uses its response
 collection window plus a short connection/cleanup allowance. Timeouts must be
 positive and at most 300 seconds. `wake_lead_seconds` is an integer from 0 to
 86400. Unknown settings are rejected. Settings and definitions are private user
@@ -487,8 +521,9 @@ Completion has its own short network budget and an outer two-second limit.
 It does not wait for a long configured discovery timeout. No answers means no
 candidates, not proof that a computer is absent. Completion never launches an
 action or changes a schedule. Path completion within an arbitrary action string
-is not provided. `--popup` accepts free text and does not suggest filenames
-or action names for the message. This integration is for Bash, not Fish or Zsh.
+is not provided. Completion treats `--popup` messages and `--run` commands as
+literal text. After a `--run` command, Tab offers `--timeout`. This integration
+is for Bash.
 
 To enable it in an already open Bash terminal:
 

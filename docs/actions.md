@@ -8,6 +8,10 @@ a literal popup message. Choose one of them: `--set NAME` saves the definition;
 HINT service and start in that user's home directory, including fires issued
 from a local terminal.
 
+For [terminal output](../README.md#terminal-output), use `--run COMMAND`.
+The shell always interprets this argument as command text. The file and
+media routing below applies only to `--action`.
+
 ## Routing and lifetime
 
 `--popup TEXT` opens HINT's own fullscreen text window. It stays until

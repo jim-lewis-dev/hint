@@ -45,7 +45,7 @@ class CompletionTests(unittest.TestCase):
             self.assertEqual(self.candidates("hint", "--set", "new_signal"), [])
 
     def test_options_only_offer_modifiers_for_set(self):
-        self.assertEqual(self.candidates("hint", "--r"), ["--resume", "--remove", "--ready", "--remote"])
+        self.assertEqual(self.candidates("hint", "--r"), ["--resume", "--remove", "--ready", "--remote", "--run"])
         self.assertEqual(self.candidates("hint", "--set", "new_name", "--a"), ["--action"])
         self.assertEqual(self.candidates("hint", "--set", "new_name", "--h"), ["--help"])
         self.assertNotIn("--handler", self.candidates("hint", "--set", "new_name", ""))
@@ -55,6 +55,26 @@ class CompletionTests(unittest.TestCase):
         self.assertEqual(self.candidates("hint", "--set", "new_name", "--action", "--f"), [])
         self.assertEqual(self.candidates("hint", "--set", "new_name", "--time", "2026-"), [])
         self.assertNotIn("--get", self.candidates("hint", "--set", "new_name", ""))
+
+    def test_run_options_and_target_completion(self):
+        self.assertEqual(self.candidates("hint", "--remote", "birch", "--ru"), ["--run"])
+        self.assertEqual(self.candidates("hint", "--run", "pwd", ""), ["--remote", "--timeout", "--help"])
+        self.assertEqual(self.candidates("hint", "--run=pwd", "--remote=birch", "--t"), ["--timeout"])
+        self.assertEqual(self.candidates("hint", "--timeout", "60", "--ru"), ["--run"])
+        self.assertNotIn("--timeout", self.candidates("hint", "--run", "pwd", "--timeout=60", ""))
+        self.assertNotIn("--timeout", self.candidates("hint", ""))
+        for args in (("--fire", "bell"), ("--set", "bell"), ("--action", "pwd"), ("--status", "bell")):
+            self.assertFalse({"--run", "--timeout"} & set(self.candidates("hint", *args, "")))
+        with patch.object(network, "discover", return_value=["alder", "birch"]):
+            self.assertEqual(self.candidates("hint", "--run", "pwd", "--remote", "b"), ["birch"])
+
+    def test_run_payload_and_timeout_are_literal(self):
+        with patch.object(network, "_run_client", side_effect=AssertionError("network used")):
+            for suffix in (("--run", ""), ("--run", "--remote=other"), ("--run=",),
+                           ("--run", "=", "--status"), ("--run=echo", "--timeout", "")):
+                with self.subTest(suffix=suffix):
+                    self.assertEqual(self.candidates("hint", *suffix), [])
+            self.assertIn("--remote", self.candidates("hint", "--run=--remote=other", ""))
 
     def test_remote_discovery_and_remote_names(self):
         before = self.table.read_bytes()

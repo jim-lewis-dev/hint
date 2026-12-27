@@ -5,7 +5,7 @@ runtime coordination, not another database or status file.
 """
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import datetime
 import fcntl
 import hashlib
@@ -53,6 +53,7 @@ class RunManager:
         self._launcher = launcher
         self._lock = threading.RLock()
         self._active = []
+        self._run_ids = OrderedDict()
         self._recent = deque(maxlen=recent_limit)
         self._next_temporary = 1
         self._closed = False
@@ -96,7 +97,7 @@ class RunManager:
     def _refresh(self) -> None:
         remaining = []
         for run in self._active:
-            if run.get("_starting"):
+            if run.get("_starting") or run.get("_collecting"):
                 remaining.append(run)
                 continue
             action = run["_action"]
@@ -106,6 +107,7 @@ class RunManager:
                 continue
             run["active"] = False
             run["ended_at"] = _now()
+            code = run.get("_capture_code", code)
             run["exit_code"] = code
             if getattr(action, "untracked", False):
                 run["state"] = "launched" if code == 0 else "failed"
@@ -123,7 +125,8 @@ class RunManager:
             self._recent.append(self._public(run))
         self._active = remaining
 
-    def start(self, name: str | None, action: str | None = None, *, popup: str | None = None) -> dict:
+    def start(self, name: str | None, action: str | None = None, *, popup: str | None = None,
+              capture=None) -> dict:
         with self._lock:
             self._refresh()
             check_deadline()
@@ -144,6 +147,8 @@ class RunManager:
                 raise HintError(label + " cannot be empty.")
             if "\0" in text:
                 raise HintError(label + " cannot contain a NUL character.")
+            if capture is not None:
+                capture.reserve(self._run_ids)
             temporary = name is None
             target = name if name is not None else f"HINT-{self._next_temporary:03d}"
             if temporary:
@@ -178,13 +183,16 @@ class RunManager:
                 return self._closed or run["_cancelled"]
 
         try:
-            if self._launcher is None:
-                from hint_playback import launch
-                launch_options = {"environment": environment, "cancelled": cancelled_before_spawn}
+            if capture is not None:
+                process = capture.launch(environment, cancelled_before_spawn)
             else:
-                launch = self._launcher
-                launch_options = {}
-            process = launch(popup=popup, **launch_options) if popup is not None else launch(action, **launch_options)
+                if self._launcher is None:
+                    from hint_playback import launch
+                    launch_options = {"environment": environment, "cancelled": cancelled_before_spawn}
+                else:
+                    launch = self._launcher
+                    launch_options = {}
+                process = launch(popup=popup, **launch_options) if popup is not None else launch(action, **launch_options)
             if process is None:
                 raise HintError("Action launcher did not return a managed run.")
         except BaseException as error:
@@ -213,9 +221,24 @@ class RunManager:
                        _action=process, _starting=False)
             cancelled = self._closed or run["_cancelled"]
             run["state"] = "stopping" if cancelled else "running"
-            if not cancelled:
+            if not cancelled and capture is None:
                 return {"op": "fire", "signal": target, "run": target,
                         "temporary": temporary, "fired": True}
+            run["_collecting"] = not cancelled
+
+        if not cancelled:
+            # Pipe reads must never hold the registry lock. Reserve the run
+            # until both pipes have drained, even if its shell exits early.
+            result = None
+            try:
+                result = capture.collect(process, target)
+                return result
+            finally:
+                with self._lock:
+                    if result is not None:
+                        run["_capture_code"] = result["code"]
+                    run["_collecting"] = False
+                    self._refresh()
 
         # Stop/close may arrive while the launcher is blocked. Never leave a
         # child running merely because it appeared after that request returned.
@@ -228,6 +251,9 @@ class RunManager:
                 run["state"] = "running"
             raise HintError(f"Could not stop cancelled run '{target}': {sanitize_error(error)}") from error
         finally:
+            if capture is not None:
+                process.process.stdout.close()
+                process.process.stderr.close()
             with self._lock:
                 self._refresh()
         raise HintError(f"Run '{target}' was stopped while starting.")
@@ -269,7 +295,7 @@ class RunManager:
             result = {
                 "op": "status",
                 "host": socket.gethostname(),
-                "capabilities": ["partial-set", "inline-fire", "controls", "popup"],
+                "capabilities": ["partial-set", "inline-fire", "controls", "popup", "run"],
                 "service": "running",
                 "network": self._network_state,
                 "definitions": definitions,
@@ -360,6 +386,7 @@ class RunManager:
         operation = body["op"]
         allowed = {
             "fire": {"op", "name", "action", "popup"},
+            "run": {"op", "command", "timeout", "nonce"},
             "pause": {"op", "name"}, "resume": {"op", "name"}, "stop": {"op", "name"},
             "status": {"op", "name"},
             "session": {"op", "environment"},
@@ -371,6 +398,10 @@ class RunManager:
             return self.status(body.get("name"))
         if operation in {"pause", "resume", "stop"}:
             return self.control(operation, body.get("name"))
+        if operation == "run":
+            from hint_capture import Capture, LABEL
+            capture = Capture(body.get("command"), body.get("timeout"), body.get("nonce"))
+            return self.start(None, LABEL, capture=capture)
         if operation == "fire":
             name = body.get("name")
             action = body.get("action")
@@ -594,7 +625,7 @@ def request(body: dict, timeout=10, *, path=None) -> dict:
     remote_deadline = check_deadline()
     if remote_deadline is not None:
         deadline = min(deadline, remote_deadline)
-    if remote_deadline is not None or body.get("op") in {"fire", "pause", "resume", "stop"}:
+    if remote_deadline is not None or body.get("op") in {"fire", "run", "pause", "resume", "stop"}:
         body = {**body, "deadline": deadline}
     raw = json.dumps(body, separators=(",", ":")).encode() + b"\n"
     if len(raw) > MAX_MESSAGE:

@@ -42,6 +42,7 @@ def parser(*, remote_command=False) -> argparse.ArgumentParser:
         prog="hint", description="HINT - Human INTerrupt. An alarm clock with unreasonable ambition.",
         epilog="Examples:\n  hint --set stretch --popup 'Time to stretch!'\n"
                "  hint --fire stretch --remote beacon\n"
+               "  hint --remote beacon --run 'hostname -s'\n"
                "  hint --list --remote\n"
                "  hint --fire --popup 'Dinner is ready!'\n"
                "  hint --set stretch --time '2027-02-10 09:00'\n"
@@ -50,6 +51,10 @@ def parser(*, remote_command=False) -> argparse.ArgumentParser:
         allow_abbrev=False, add_help=not remote_command
     )
     op = p.add_mutually_exclusive_group(required=True)
+    op.add_argument("--run", metavar="COMMAND", action=OnceAction,
+                    help="run one shell command and return its output and exit code")
+    p.add_argument("--timeout", metavar="SECONDS", type=int, action=OnceAction,
+                   help="with --run: execution limit from 1 to 290 seconds (default 30)")
     op.add_argument("--fire", nargs="?", const="", metavar="NAME", action=OnceAction,
                     help="launch a saved action, or use --action/--popup for a temporary run")
     for flag, help_text in (
@@ -97,6 +102,10 @@ def parser(*, remote_command=False) -> argparse.ArgumentParser:
 
 
 def validate_args(args) -> None:
+    if args.timeout is not None and (args.run is None or not 1 <= args.timeout <= 290):
+        raise HintError("Use --timeout with --run and supply 1 to 290 seconds.")
+    if args.run is not None and (not args.run.strip() or "\0" in args.run):
+        raise HintError("Supply a nonempty command without NUL characters.")
     if args.remote is True and not args.list:
         raise HintError("Supply a hostname after --remote; only --list can use --remote without a hostname.")
     for value in (args.set_name, args.fire, args.get, args.remove, args.pause, args.resume,
@@ -172,6 +181,9 @@ def _offline_status(name=None):
 
 
 def execute(args):
+    if args.run is not None:
+        from hint_run import execute as run_command
+        return run_command(args.remote, args.run, args.timeout or 30)
     if args.remote is True:
         from hint_network import list_all
         return list_all()
@@ -233,9 +245,12 @@ def command_text(text: str) -> str:
         argv = shlex.split(text)
         if not argv or argv[0] != "hint":
             raise HintError("Invalid remote HINT command.")
+        if argv[1:2] == ["_run"]:
+            from hint_run import receive
+            return json.dumps(receive(argv[2:]), separators=(",", ":"))
         args = parser(remote_command=True).parse_args(argv[1:])
         validate_args(args)
-        if args.serve or args.discover or args.ready or args.remote:
+        if args.serve or args.discover or args.ready or args.remote or args.run is not None:
             raise HintError("Invalid remote HINT command.")
         result = execute(args)
     except (Exception, SystemExit) as exc:
@@ -480,6 +495,9 @@ def main(argv: list[str] | None = None) -> int:
                 options.append("--enable-wake")
             return ready(options)
         result = execute(args)
+        if args.run is not None:
+            from hint_run import display
+            return display(result)
         if args.list and args.remote is True:
             output = render(result, args)
             if output:
@@ -496,6 +514,11 @@ def main(argv: list[str] | None = None) -> int:
                     or (control and (result.get("failed") or result.get("unsupported"))))
         print(render(result, args), file=sys.stderr if failed else sys.stdout)
         return 1 if failed else 0
+    except KeyboardInterrupt:
+        if args is None or args.run is None:
+            raise
+        print("Stopped waiting. The command may still be running. Check HINT status.", file=sys.stderr)
+        return 130
     except HintError as exc:
         host = getattr(args, "remote", None) or socket.gethostname()
         if host is True:

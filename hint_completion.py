@@ -10,13 +10,13 @@ NAME = re.compile(r"^[A-Za-z0-9_-]+$")
 DEFINITION_OPTIONS = frozenset(("--set", "--fire", "--get", "--remove"))
 CONTROL_OPTIONS = frozenset(("--pause", "--resume", "--stop"))
 NAME_OPTIONS = DEFINITION_OPTIONS | CONTROL_OPTIONS | {"--status"}
-VALUE_OPTIONS = NAME_OPTIONS | {"--remote", "--time", "--action", "--popup", "--server"}
+VALUE_OPTIONS = NAME_OPTIONS | {"--remote", "--time", "--action", "--popup", "--server", "--run", "--timeout"}
 OPTIONAL_VALUES = {"--fire", "--status"}
-OPERATIONS = NAME_OPTIONS | {"--list", "--discover", "--ready"}
+OPERATIONS = NAME_OPTIONS | {"--list", "--discover", "--ready", "--run"}
 OPTIONS = (
     "--set", "--fire", "--pause", "--resume", "--stop", "--status",
     "--get", "--remove", "--list", "--discover", "--ready",
-    "--remote", "--action", "--popup", "--time", "--no-time", "--wake", "--no-wake",
+    "--remote", "--run", "--timeout", "--action", "--popup", "--time", "--no-time", "--wake", "--no-wake",
     "--server", "--local", "--enable-wake", "--help"
 )
 COMPLETION_TIMEOUT = 1.6
@@ -150,6 +150,13 @@ def complete(words: list[str], cword: int) -> list[str]:
         return []
     else:
         candidates = [candidate for candidate in OPTIONS if candidate not in used]
+        if "--timeout" in used:
+            candidates = [c for c in candidates if c in {"--run", "--remote", "--help"}]
+        elif "--run" not in used:
+            candidates.remove("--timeout")
+        if used & {"--action", "--popup", "--time", "--no-time", "--wake", "--no-wake",
+                   "--server", "--local", "--enable-wake"}:
+            candidates = [c for c in candidates if c != "--run"]
         if "--set" not in used:
             forbidden = {"--time", "--no-time", "--wake", "--no-wake"}
             if "--fire" not in used or "--fire" in values:

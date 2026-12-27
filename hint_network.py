@@ -398,6 +398,24 @@ def _server_worker(config: dict) -> int:
                 else:
                     print("HINT busy during startup. Command discarded.", file=sys.stderr, flush=True)
 
+        # A command can wait for a child. Reserve service capacity for alarms,
+        # status and stop, and keep the regular dispatcher responsive.
+        slots = threading.BoundedSemaphore(4)
+
+        def handle(event):
+            try:
+                with command_deadline(event["deadline"]):
+                    reply = _hint().command_text(event["payload"])
+            except Exception as error:
+                reply = json.dumps({"error": _safe(error)})
+            respond(event, reply)
+
+        def wait_for_run(event):
+            try:
+                handle(event)
+            finally:
+                slots.release()
+
         def dispatch():
             # Preserve command order while Messenger answers discovery. Never
             # start a command that expired while waiting behind another one.
@@ -408,12 +426,13 @@ def _server_worker(config: dict) -> int:
                     continue
                 if stop.is_set() or time.monotonic() >= event["deadline"]:
                     continue
-                try:
-                    with command_deadline(event["deadline"]):
-                        reply = _hint().command_text(event["payload"])
-                except Exception as error:
-                    reply = json.dumps({"error": _safe(error)})
-                respond(event, reply)
+                if str(event.get("payload", "")).startswith("hint _run "):
+                    if slots.acquire(blocking=False):
+                        threading.Thread(target=wait_for_run, args=(event,), daemon=True).start()
+                    else:
+                        respond(event, json.dumps({"error": "HINT is busy. Request declined."}))
+                else:
+                    handle(event)
 
         messenger = AgentMessenger(server_name(), transport, on_event=receive)
         dispatcher = threading.Thread(target=dispatch, name="hint-commands", daemon=True)
