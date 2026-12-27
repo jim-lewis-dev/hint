@@ -644,19 +644,22 @@ def ready(source, args, paths=None):
         raise ReadyError('The HINT branch has no upstream repository. Configure its Git upstream before updating.')
     try:
         _run(['git', '-C', source, 'fetch', '--', remote, remote_branch], capture=True, timeout=45)
-    except (ReadyError, subprocess.TimeoutExpired) as error:
+    except (ReadyError, subprocess.TimeoutExpired):
         if paths.environment.exists():
-            print(f'Could not check for updates: {error}.', file=sys.stderr)
             _service('enable', 'hint.service')
-            result = session(paths)
-            _ready_message(paths, result)
-            return result
-        raise
+            session(paths)
+            raise ReadyError('Could not fetch the HINT update. The installed service is running. '
+                             'Source and dependencies are unverified.') from None
+        raise ReadyError('Could not fetch the HINT update. Check network and Git access.') from None
     before = _source_revision(source)
     marker = paths.environment / '.hint-revision'
     installed_revision = marker.read_text().strip() if marker.is_file() else None
-    incoming = _run(['git', '-C', source, 'rev-list', '--count', 'HEAD..FETCH_HEAD'], capture=True)
-    if int(incoming.stdout.strip()) or installed_revision != before or args.enable_wake:
+    counts = _run(['git', '-C', source, 'rev-list', '--count', '--left-right', 'HEAD...FETCH_HEAD'], capture=True)
+    ahead, incoming = map(int, counts.stdout.split())
+    if ahead and not incoming:
+        raise ReadyError('Local HINT commits are ahead of the upstream branch. Review them before updating. '
+                         'Your changes were left untouched.')
+    if incoming or installed_revision != before or args.enable_wake:
         _preflight_update(paths)
     merged = _run(['git', '-C', source, 'merge', '--ff-only', '--', 'FETCH_HEAD'], capture=True, check=False)
     if merged.returncode:

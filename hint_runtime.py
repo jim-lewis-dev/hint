@@ -59,6 +59,11 @@ class RunManager:
         self._update_token = None
         self._update_deadline = 0.0
         self._network_state = "connecting"
+        self._network_versions = ""
+
+    def set_network_versions(self, versions: str) -> None:
+        with self._lock:
+            self._network_versions = versions
 
     def set_network_state(self, value: str) -> None:
         with self._lock:
@@ -274,6 +279,8 @@ class RunManager:
                 "active_count": sum(run["active"] for run in runs),
                 "updating": self._updating()
             }
+            if self._network_versions:
+                result["network_versions"] = self._network_versions
             if definitions_error is not None:
                 result["definitions_error"] = definitions_error
             return result

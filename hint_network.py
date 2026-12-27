@@ -450,7 +450,7 @@ def _stop_process(process) -> None:
         process.stdout.close()
 
 
-def _supervise(process, stop: threading.Event, state_callback=None) -> str:
+def _supervise(process, stop: threading.Event, state_callback=None, versions_callback=None) -> str:
     ready = False
     connected = False
     deadline = time.monotonic() + SERVER_START_TIMEOUT
@@ -484,8 +484,10 @@ def _supervise(process, stop: threading.Event, state_callback=None) -> str:
                 ready = True
                 connected = True
                 deadline = time.monotonic() + SERVER_WATCHDOG_SECONDS
-                versions = " " + event["versions"] if event.get("versions") else ""
-                print(f"HINT listening on {hostname()}{versions}", flush=True)
+                versions = event.get("versions") or ""
+                if versions_callback is not None:
+                    versions_callback(versions)
+                print(f"HINT listening on {hostname()} {versions}".rstrip(), flush=True)
                 if state_callback is not None:
                     state_callback("connected")
             elif event.get("event") == "heartbeat" and ready:
@@ -502,7 +504,7 @@ def _supervise(process, stop: threading.Event, state_callback=None) -> str:
     return ""
 
 
-def serve(stop: threading.Event, state_callback=None) -> None:
+def serve(stop: threading.Event, state_callback=None, versions_callback=None) -> None:
     """Supervise the installed server; child requests call hint.command_text."""
     while not stop.is_set():
         process = None
@@ -522,13 +524,15 @@ def serve(stop: threading.Event, state_callback=None) -> None:
             )
             process.stdin.write((json.dumps(config) + "\n").encode())
             process.stdin.close()
-            reason = _supervise(process, stop, state_callback)
+            reason = _supervise(process, stop, state_callback, versions_callback)
             if reason and not stop.is_set():
                 print(f"HINT NATS: {_safe(reason)}", file=sys.stderr, flush=True)
         except Exception as error:
             if not stop.is_set():
                 print(f"HINT NATS: {_safe(error)}", file=sys.stderr, flush=True)
         finally:
+            if versions_callback is not None:
+                versions_callback("")
             if state_callback is not None and not local_only:
                 state_callback("unavailable")
             if process is not None:

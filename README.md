@@ -238,8 +238,10 @@ that already started, and an empty status alone cannot rule out a late start.
 
 If the broker's message limit prevents a full response, check the result
 locally on the receiver. For a large list, try `hint --get NAME --remote HOST`.
-The service journal's listening line reports installed package versions and
-short Git revisions where available.
+The service journal and `hint --status` show package versions and available
+Git revisions reported by the running network worker at startup. Use
+`hint --status --remote HOST` to check a peer. Older peers and services
+without an active worker can omit the messaging line.
 
 Remote commands run as the receiving desktop user. Use a broker accessible only
 to trusted users and computers, with appropriate NATS authentication and network
@@ -399,7 +401,9 @@ stable Python client in a fresh environment. It compares the installed Git
 commits as well as version numbers. Matching dependencies leave the service
 running. A dependency change goes through the same idle check and activation
 as an application update. Failed preparation leaves the working service alone.
-This needs network access for a complete check. It does not update the broker,
+If Git cannot fetch updates, HINT keeps the installed service available and
+returns a nonzero exit code. Unpublished local commits also stop the update
+for review. This command does not update the broker,
 other machines or the desktop session at login.
 
 Keep the source checkout available: installation remembers its location. If it

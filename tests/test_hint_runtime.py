@@ -134,6 +134,19 @@ class RuntimeTests(unittest.TestCase):
         self.manager = RunManager(launch, recent_limit=3)
         self.addCleanup(self.manager.close)
 
+    def test_worker_versions_survive_reconnect_and_clear_on_worker_exit(self):
+        import hint
+        args = hint.parser().parse_args(["--status", "--remote", "beacon"])
+        self.assertNotIn("Messaging:", hint.render(self.manager.status(), args))
+        self.manager.set_network_versions("nats-py=2.17.0")
+        for state in ("connected", "unavailable", "connected"):
+            self.manager.set_network_state(state)
+            with patch("hint_runtime.request", return_value=self.manager.status()):
+                reply = json.loads(hint.command_text("hint --status"))
+            self.assertIn("Messaging: nats-py=2.17.0", hint.render(reply, args))
+        self.manager.set_network_versions("")
+        self.assertNotIn("network_versions", self.manager.status())
+
     def require_ipc(self):
         try:
             with socket.socket(socket.AF_UNIX):

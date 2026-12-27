@@ -360,7 +360,7 @@ class NetworkTests(unittest.TestCase):
     def test_reconnecting_worker_reports_unavailable_without_being_restarted(self):
         script = """
 import json,time
-for event in ({'event':'ready'}, {'event':'heartbeat','connected':False},
+for event in ({'event':'ready','versions':'nats-py=2.17.0'}, {'event':'heartbeat','connected':False},
               {'event':'heartbeat','connected':False}, {'event':'heartbeat','connected':True}):
     print(json.dumps(event), flush=True)
     time.sleep(0.02)
@@ -369,6 +369,7 @@ time.sleep(10)
         process = subprocess.Popen([sys.executable, "-u", "-c", script], stdout=subprocess.PIPE)
         stop = threading.Event()
         states = []
+        versions = []
 
         def record(state):
             states.append(state)
@@ -377,7 +378,8 @@ time.sleep(10)
 
         try:
             with contextlib.redirect_stdout(io.StringIO()) as output:
-                self.assertEqual(network._supervise(process, stop, record), "")
+                self.assertEqual(network._supervise(process, stop, record, versions.append), "")
+            self.assertEqual(versions, ["nats-py=2.17.0"])
             self.assertEqual(states, ["connected", "unavailable", "connected"])
             self.assertIsNone(process.poll(), "Reconnect must keep the existing worker alive")
             self.assertEqual(output.getvalue().count("connection lost"), 1)

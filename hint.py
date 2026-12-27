@@ -357,6 +357,8 @@ def render(result, args) -> str:
     if args.status is not None:
         lines = [_plain(result.get("host", host)), "Service: " + _plain(result["service"]),
                  "Network: " + _plain(result.get("network", "unknown"))]
+        if result.get("network_versions"):
+            lines.append("Messaging: " + _plain(result["network_versions"]))
         definitions = result.get("definitions", {})
         if definitions:
             lines += ["", _definitions(definitions, remote=bool(args.remote), display_times=result.get("display_times"))]
@@ -427,9 +429,9 @@ def serve() -> int:
             print(f"HINT wake: {sanitize_error(exc)}", file=sys.stderr, flush=True)
         thread = None
         if cfg["nats_server"] is not None:
-            def network_state(state):
-                controller.manager.set_network_state(state)
-            thread = threading.Thread(target=serve_network, args=(stop,), kwargs={"state_callback": network_state},
+            callbacks = {"state_callback": controller.manager.set_network_state,
+                         "versions_callback": controller.manager.set_network_versions}
+            thread = threading.Thread(target=serve_network, args=(stop,), kwargs=callbacks,
                                       name="hint-network", daemon=True)
             thread.start()
         else:

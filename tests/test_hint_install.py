@@ -849,6 +849,44 @@ class ReadyGitTests(unittest.TestCase):
             hint_ready.ready(self.source, options(), self.paths)
         install.assert_called_once_with(self.source, options(), self.paths)
 
+    def test_failed_update_keeps_installed_session_but_exits_unsuccessfully(self):
+        self.paths.environment.mkdir(parents=True)
+        (self.paths.environment / '.hint-owned').write_text('HINT managed environment\n')
+        self.origin.rename(self.root / 'offline')
+        original = hint_ready._run
+
+        def timeout(argv, **kwargs):
+            if 'fetch' in argv:
+                raise subprocess.TimeoutExpired(argv, 45)
+            return original(argv, **kwargs)
+
+        for runner in (original, timeout):
+            error = io.StringIO()
+            with self.subTest(runner=runner), patch('hint_ready._run', side_effect=runner), \
+                    patch('hint_ready.os.geteuid', return_value=1000), \
+                    patch('hint_ready.Paths.current', return_value=self.paths), \
+                    patch('hint_ready.find_source', return_value=self.source), \
+                    patch('hint_ready._service') as service, patch('hint_ready.session') as session, \
+                    patch('hint_ready._ready_message'), patch('hint_ready.install') as install, \
+                    contextlib.redirect_stderr(error):
+                self.assertEqual(hint_ready.main(['--ready']), 1)
+                service.assert_called_once_with('enable', 'hint.service')
+                session.assert_called_once_with(self.paths)
+                install.assert_not_called()
+                self.assertIn('Could not fetch', error.getvalue())
+                self.assertNotIn(str(self.origin), error.getvalue())
+
+    def test_ahead_checkout_is_preserved_without_installing_unpublished_commits(self):
+        marker = self.source / 'local'
+        marker.write_text('private work\n')
+        self.git('-C', self.source, 'add', 'local')
+        self.git('-C', self.source, '-c', 'user.name=HINT test', '-c', 'user.email=test@example.invalid',
+                 'commit', '-m', 'local commit')
+        with patch('hint_ready.install') as install, self.assertRaisesRegex(ReadyError, 'ahead'):
+            hint_ready.ready(self.source, options(), self.paths)
+        install.assert_not_called()
+        self.assertEqual(marker.read_text(), 'private work\n')
+
     def test_dirty_checkout_is_not_modified(self):
         (self.source / 'hint_ready.py').write_text('# local edit\n')
         with patch('hint_ready.install') as install, self.assertRaisesRegex(ReadyError, 'Local source changes'):
