@@ -447,7 +447,12 @@ An older peer may require updating before it supports a newly added operation.
 ### Update from an already delivered checkout
 
 For a clean Git checkout delivered by a deployment tool, run
-`python3 -EsB sync_update.py` in the checkout. This updates an existing
+`python3 -EsB sync_update.py --check` to build and test a disposable
+environment. This checks the existing service, installs the candidate into
+a new environment, tests its dependencies, launcher and settings, then
+removes the candidate. It never reserves or restarts the service.
+
+To activate it, run `python3 -EsB sync_update.py` in the checkout. This updates an existing
 running user service and makes that checkout its source. No Git upstream,
 sudo or system package installation is required. Python dependencies still
 need network access. Review any local changes before switching sources.
@@ -458,6 +463,14 @@ switch. It rejects a changed revision. For networked installations it
 requires the replacement worker to connect and report the staged versions
 within the startup window. A failed check restores the previous installation.
 A source delivery alone cannot activate an installed Python environment.
+
+If the distributor hides command output, the exit code identifies the step.
+Codes 20–22 cover installation, checkout and idle checks. Codes 23–30
+cover staging. Codes 31–32 cover the update lease and final checks.
+Code 33 identifies switching environments, 34 the user service manager,
+35 local startup and 36 the network worker. See `STAGES` in
+`sync_update.py` for individual codes. Logs, command output and local
+settings stay off the distribution channel.
 
 ## Configuration and files
 

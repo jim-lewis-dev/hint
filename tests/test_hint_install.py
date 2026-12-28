@@ -213,6 +213,48 @@ class InstallTests(unittest.TestCase):
     def managed_update(self):
         return hint_ready.install(self.source, options(), self.paths, managed=True)
 
+    def test_managed_check_builds_then_removes_stage_without_a_lease(self):
+        import sync_update
+        self.install()
+        self.calls.clear()
+        old = self.paths.environment.resolve()
+        contents = set(self.paths.app.iterdir())
+        with patch('hint_ready.Paths.current', return_value=self.paths), \
+                patch('hint_ready._checkout_revision', return_value='a'*40):
+            self.assertEqual(sync_update.main(['--check']), 0)
+        self.assertIn("Staged " + 'a'*40, self.output.getvalue())
+        self.assertTrue(any(c[1:4] == ['-m', 'pip', 'install'] for c in self.calls))
+        self.assertEqual(self.paths.environment.resolve(), old)
+        self.assertEqual(set(self.paths.app.iterdir()), contents)
+        self.assertTrue(self.active)
+        self.assertFalse(any('prepare_update' in c or 'stop' in c or 'sudo' in c for c in self.calls))
+
+    def test_managed_failure_exit_codes_distinguish_idle_install_and_activation(self):
+        import sync_update
+        self.install()
+        old = self.paths.environment.resolve()
+        with patch('hint_ready.Paths.current', return_value=self.paths), \
+                patch('hint_ready._checkout_revision', return_value='a'*40):
+            self.busy = 1
+            self.assertEqual(sync_update.main([]), 22)
+            self.busy = 0
+            self.fail_pip = True
+            self.assertEqual(sync_update.main(['--check']), 24)
+            self.fail_pip = False
+            self.fail_restart = True
+            self.assertEqual(sync_update.main([]), 34)
+            self.assertEqual(self.paths.environment.resolve(), old)
+            self.assertTrue(self.active)
+
+    def test_worker_waits_for_metadata_but_rejects_different_packages(self):
+        connected = {'network': 'connected'}
+        ready = dict(connected, network_versions='matching')
+        with patch('hint_ready.time.sleep'), patch('hint_ready._runtime', return_value=ready) as probe:
+            self.assertEqual(hint_ready._verify_worker(None, connected, 'matching'), ready)
+            probe.assert_called_once()
+        with self.assertRaisesRegex(ReadyError, 'different package'):
+            hint_ready._verify_worker(None, ready, 'other')
+
     def test_managed_update_requires_a_running_install_and_does_not_use_sudo(self):
         with self.assertRaisesRegex(ReadyError, 'running HINT'):
             self.managed_update()
@@ -258,7 +300,9 @@ class InstallTests(unittest.TestCase):
             return self.run_tool(args, **kwargs)
         with patch('hint_ready._checkout_revision', return_value='a'*40), \
                 patch('hint_ready._run', side_effect=runner):
-            with self.assertRaisesRegex(ReadyError, 'network worker'):
+            with patch('hint_ready._wait_running', return_value={
+                    'service': 'running', 'network': 'connected', 'network_versions': 'wrong'}), \
+                    self.assertRaisesRegex(ReadyError, 'network worker'):
                 self.managed_update()
             self.assertEqual(self.paths.environment.resolve(), old)
             self.assertTrue(self.active)

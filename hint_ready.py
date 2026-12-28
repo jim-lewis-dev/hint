@@ -462,15 +462,23 @@ def _checkout_revision(source):
 def _verify_worker(python, status, expected, timeout=12):
     """Require the new worker to reach the broker and report the staged packages."""
     deadline = time.monotonic() + timeout
-    while status.get('network') != 'connected' and time.monotonic() < deadline:
+    while True:
+        if status.get('network') == 'connected' and status.get('network_versions'):
+            if expected and status['network_versions'] == expected:
+                return status
+            raise ReadyError('The running HINT network worker reported different package versions.')
+        if time.monotonic() >= deadline:
+            raise ReadyError('The running HINT network worker could not confirm the staged versions and connection.')
         time.sleep(0.2)
         status = _runtime(python, {'op': 'status'}, timeout=2)
-    if status.get('network') != 'connected' or not expected or status.get('network_versions') != expected:
-        raise ReadyError('The running HINT network worker could not confirm the staged versions and connection.')
-    return status
 
 
-def install(source, args, paths=None, *, check_dependencies=False, managed=False):
+def install(source, args, paths=None, *, check_dependencies=False, managed=False,
+            stage_only=False, progress=lambda stage: None):
+    """For managed checks, build the same candidate but never take the update lease."""
+    if stage_only and not managed:
+        raise ReadyError('Staging alone requires an existing managed installation.')
+    progress('installation')
     paths = paths or Paths.current()
     if os.geteuid() == 0:
         raise ReadyError('Run this as your normal desktop user, without sudo.')
@@ -489,12 +497,14 @@ def install(source, args, paths=None, *, check_dependencies=False, managed=False
             if not (_owned_environment(paths.environment, paths) and paths.config.is_file()
                     and paths.service.is_file() and _service_active()):
                 raise ReadyError('A running HINT installation is required. Run hint --ready locally first.')
+            progress('checkout')
             expected_revision = _checkout_revision(source)
         if check_dependencies:
             print('Checking HINT dependencies...', flush=True)
         else:
+            progress('idle')
             _preflight_update(paths)
-            print('Installing HINT...', flush=True)
+            print('Checking HINT...' if stage_only else 'Installing HINT...', flush=True)
         if not check_dependencies and not managed:
             _run(['sudo', 'apt-get', 'update'], timeout=600)
             _run(['sudo', 'apt-get', 'install', '-y', 'python3-venv', 'python3-gi',
@@ -516,9 +526,12 @@ def install(source, args, paths=None, *, check_dependencies=False, managed=False
                                                    paths.autostart, paths.app / 'source')}
         try:
             # venv paths remain permanent: moving them breaks script shebangs.
+            progress('venv')
             _run(['python3', '-m', 'venv', stage], timeout=120)
+            progress('dependencies')
             _run([python, '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check', source], timeout=600)
             _run([python, '-m', 'pip', 'check'], timeout=30, capture=True)
+            progress('packages')
             candidate = _installed_stack(python)
             if check_dependencies:
                 # Compare actual Git commits too. A source change need not bump
@@ -541,21 +554,27 @@ def install(source, args, paths=None, *, check_dependencies=False, managed=False
                     return result
                 print('Restoring HINT settings.' if missing_config else 'HINT dependencies changed.', flush=True)
                 _preflight_update(paths)
+            progress('signals')
             _validate_signals(python, table)
+            progress('launcher')
             _run([stage / 'bin/hint', '--help'], capture=True, timeout=10)
             _run([python, '-I', '-c', 'import hint, hint_runtime, hint_playback, hint_network, hint_completion, hint_run, hint_capture'], timeout=10)
+            progress('gtk')
             _run(['/usr/bin/python3', '-c', "import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk"], timeout=10)
+            progress('checkout')
             revision = _checkout_revision(source) if managed else _source_revision(source)
             if managed and revision != expected_revision:
                 raise ReadyError('HINT source changed during preparation.')
             if revision:
                 (stage / '.hint-revision').write_text(revision + '\n')
             if managed and configuration['nats_server'] is not None:
+                progress('metadata')
                 expected_versions = _run(
                     [python, '-I', '-c', 'from hint_network import _stack_versions; print(_stack_versions())'],
                     capture=True, timeout=10).stdout.strip()
                 if not expected_versions or 'unknown' in expected_versions:
                     raise ReadyError('Cannot confirm the staged HINT package versions.')
+            progress('wake')
             wake_marker = paths.app / 'wake-access'
             if args.enable_wake or any(entry.get('wake') for entry in table.values()) or wake_marker.exists():
                 if managed:
@@ -565,6 +584,13 @@ def install(source, args, paths=None, *, check_dependencies=False, managed=False
                         raise ReadyError('Wake support needs a local hint --ready update.')
                 else:
                     _wake_support(source, paths)
+            progress('gate')
+            if stage_only:
+                _preflight_update(paths)
+                if not _service_active() or _checkout_revision(source) != expected_revision:
+                    raise ReadyError('The HINT service or checkout changed while staging.')
+                shutil.rmtree(stage)
+                return {'staged': expected_revision}
             active = _service_active()
             enabled = _service('is-enabled', '--quiet', 'hint.service', check=False).returncode == 0
             if active:
@@ -574,6 +600,7 @@ def install(source, args, paths=None, *, check_dependencies=False, managed=False
                     count = gate.get('active', 0)
                     raise ReadyError(f'Update available. Finish or stop {count} active runs, then run hint --ready again.'
                                      if count else 'Another HINT update is already in progress.')
+            progress('revalidate')
             configuration, table = _configuration(paths, args, prepared=configuration)
             _validate_signals(python, table)
             if managed and (not active or _checkout_revision(source) != expected_revision):
@@ -582,6 +609,7 @@ def install(source, args, paths=None, *, check_dependencies=False, managed=False
                 parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             _create_json(paths.config, configuration)
             _create_json(paths.signals, table)
+            progress('switch')
             activation_started = True
             if active:
                 _service('stop', 'hint.service')
@@ -598,12 +626,15 @@ def install(source, args, paths=None, *, check_dependencies=False, managed=False
             paths.service.chmod(0o644)
             paths.autostart.write_text(_desktop_entry(paths))
             paths.autostart.chmod(0o644)
+            progress('systemd')
             _service('daemon-reload')
             _import_desktop_environment()
             _service('enable', 'hint.service')
             _service('restart', 'hint.service')
+            progress('startup')
             status = _wait_running(python)
             if managed and configuration['nats_server'] is not None:
+                progress('worker')
                 status = _verify_worker(python, status, expected_versions)
             committed = True
             _ready_message(paths, status)

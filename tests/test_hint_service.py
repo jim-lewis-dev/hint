@@ -189,6 +189,66 @@ class LiveServiceTests(ServiceFixture):
                 cls.broker.kill()
                 cls.broker.wait(timeout=1)
 
+    @unittest.skipUnless(os.environ.get("HINT_TEST_UPGRADE") == "1" or
+                         (os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("NATS_SERVER_BIN")),
+                         "requires isolated network installation and system GTK")
+    def test_upgrade_from_016_with_real_workers(self):
+        """Exercise the packaged launcher, control sockets and broker on both sides of the swap."""
+        from unittest.mock import patch
+        import hint_ready
+        import sync_update
+
+        env = self.server_env
+        env.pop("PYTHONPATH", None)
+        env.update(HOME=str(self.root), GIT_TERMINAL_PROMPT="0")
+        self.configure(env, self.broker_url)
+        paths = hint_ready.Paths(self.root, Path(env["XDG_CONFIG_HOME"]), Path(env["XDG_DATA_HOME"]))
+        old = paths.app / "env-original"
+        old_python = old / "bin/python"
+        subprocess.run([sys.executable, "-m", "venv", old], env=env, check=True)
+        subprocess.run([old_python, "-m", "pip", "install", "--quiet",
+                        "git+https://github.com/jim-lewis-dev/hint.git@8986be54db8c7e156b55dbe9dfc748cd7c0597fe"],
+                       env=env, check=True, timeout=240)
+        (old / ".hint-owned").write_text("HINT managed environment\n")
+        paths.environment.symlink_to(old)
+        paths.service.parent.mkdir(parents=True)
+        paths.service.write_text(hint_ready._unit(PROJECT, paths))
+        paths.command.parent.mkdir(parents=True)
+        paths.command.symlink_to(paths.environment / "bin/hint")
+        paths.signals.write_text(json.dumps({"message": {"action": "true"}}))
+        saved = paths.config.read_bytes(), paths.signals.read_bytes()
+
+        def service(operation, *args, **kwargs):
+            # Replace only the service manager. Never point the user's unit at the test.
+            if operation == "stop":
+                self.service.terminate()
+                self.assertEqual(self.service.wait(timeout=6), 0)
+            elif operation in ("start", "restart"):
+                with self.stdout_path.open("a") as output, self.stderr_path.open("a") as errors:
+                    self.service = subprocess.Popen([paths.command, "--serve"], cwd=self.root, env=env,
+                                                    stdout=output, stderr=errors, stdin=subprocess.DEVNULL)
+            elif operation == "is-active":
+                self.assertIsNone(self.service.poll())
+            else:
+                self.assertIn(operation, ("enable", "is-enabled", "import-environment", "daemon-reload"))
+            return subprocess.CompletedProcess([operation], 0)
+
+        with patch.dict(os.environ, env, clear=True), patch.object(hint_ready, "_service", side_effect=service):
+            service("start")
+            self.wait_for(lambda: "HINT listening on" in self.stdout_path.read_text(), timeout=12)
+            original = self.service
+            self.assertEqual(sync_update.main(["--check"]), 0)
+            self.assertIs(self.service, original)
+            self.assertIsNone(original.poll())
+            self.assertEqual(paths.environment.resolve(), old)
+            self.assertEqual(sync_update.main([]), 0, self.stderr_path.read_text())
+            self.assertEqual(original.returncode, 0)
+            self.assertNotEqual(paths.environment.resolve(), old)
+            self.assertEqual(saved, (paths.config.read_bytes(), paths.signals.read_bytes()))
+            result = subprocess.check_output([paths.command, "--run", "printf migrated"],
+                                             cwd=self.root, env=env, timeout=10)
+            self.assertEqual(result, b"migrated")
+
     def test_real_service_remote_operations_clock_and_shutdown(self):
         self.configure(self.server_env, self.broker_url)
         self.configure(self.client_env, self.broker_url)
