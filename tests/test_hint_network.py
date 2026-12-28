@@ -528,6 +528,29 @@ class LiveNetworkTests(unittest.TestCase):
                 worker.join(3)
             self.assertFalse(worker.is_alive())
 
+    def test_versions_reads_actual_broker_and_only_requests_status(self):
+        import hint_versions
+        from urllib.parse import urlsplit
+        self.reply = {"host": "test", "op": "status", "service": "running", "network": "connected",
+                      "network_versions": "nats-py=2.17.0", "definitions": {"private": {}}}
+        with tempfile.TemporaryDirectory(prefix="older checkout ") as old, \
+                patch.object(network, "hostname", return_value="test"), \
+                patch.object(hint_versions, "_reference", return_value=None), \
+                patch.object(hint_versions.Path, "is_file", return_value=False):
+            Path(old, "hint_network.py").write_text("raise SystemExit(1)")
+            previous = os.getcwd()
+            try:
+                os.chdir(old)
+                result = hint.run(["--versions"])
+            finally:
+                os.chdir(previous)
+        self.assertEqual(result["broker"]["endpoint"], urlsplit(self.server_url).netloc)
+        self.assertRegex(result["broker"]["version"], r"^[0-9]+[.][0-9]+[.][0-9]+")
+        self.assertEqual(result["hosts"]["test"]["packages"][-1], "2.17.0")
+        self.assertEqual(self.received, ["hint --status"])
+        self.assertFalse(result["current"])
+        self.assertNotIn("private", json.dumps(result))
+
     def test_live_remote_preserves_existing_command_string_and_json_response(self):
         self.assertEqual(network.remote("test", ["--list"]), self.reply)
         self.assertEqual(self.received, ["hint --list"])

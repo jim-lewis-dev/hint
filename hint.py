@@ -46,7 +46,7 @@ def parser(*, remote_command=False) -> argparse.ArgumentParser:
                "  hint --list --remote\n"
                "  hint --fire --popup 'Dinner is ready!'\n"
                "  hint --set stretch --time '2027-02-10 09:00'\n"
-               "  hint --status\n  hint --ready",
+               "  hint --status\n  hint --versions\n  hint --ready",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False, add_help=not remote_command
     )
@@ -69,6 +69,7 @@ def parser(*, remote_command=False) -> argparse.ArgumentParser:
                     help="create an action or change only the supplied attributes")
     for flag, help_text in (
         ("list", "list saved actions"), ("discover", "list responding HINT hostnames"),
+        ("versions", "check live HINT computers and the NATS broker against upstream"),
         ("ready", "install/update HINT and ensure its local service is running"),
         ("serve", argparse.SUPPRESS)
     ):
@@ -132,6 +133,8 @@ def validate_args(args) -> None:
                 raise HintError(label + " cannot be empty.")
             if "\0" in text:
                 raise HintError(label + " cannot contain a NUL character.")
+    if args.versions and args.remote:
+        raise HintError("--versions checks all computers. Omit --remote.")
     if args.remote and (args.serve or args.discover or args.ready):
         raise HintError("--serve, --discover and --ready are local operations.")
     if (args.server is not None or args.local or args.enable_wake) and not args.ready:
@@ -181,6 +184,9 @@ def _offline_status(name=None):
 
 
 def execute(args):
+    if args.versions:
+        from hint_versions import collect
+        return collect()
     if args.run is not None:
         from hint_run import execute as run_command
         return run_command(args.remote, args.run, args.timeout or 30)
@@ -250,7 +256,7 @@ def command_text(text: str) -> str:
             return json.dumps(receive(argv[2:]), separators=(",", ":"))
         args = parser(remote_command=True).parse_args(argv[1:])
         validate_args(args)
-        if args.serve or args.discover or args.ready or args.remote or args.run is not None:
+        if args.serve or args.discover or args.versions or args.ready or args.remote or args.run is not None:
             raise HintError("Invalid remote HINT command.")
         result = execute(args)
     except (Exception, SystemExit) as exc:
@@ -325,6 +331,9 @@ def _check_result(result, args):
 
 
 def render(result, args) -> str:
+    if args.versions:
+        from hint_versions import report
+        return report(result, _table)
     if args.list and args.remote is True:
         return "\n\n".join(
             _plain(host) + "\n" + _definitions(value["definitions"], remote=host != result["local_host"])
@@ -495,6 +504,9 @@ def main(argv: list[str] | None = None) -> int:
                 options.append("--enable-wake")
             return ready(options)
         result = execute(args)
+        if args.versions:
+            print(render(result, args))
+            return 0 if result["current"] else 1
         if args.run is not None:
             from hint_run import display
             return display(result)

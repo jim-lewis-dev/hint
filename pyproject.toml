@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "human-interrupt"
-version = "0.2.1"
+version = "0.3.0"
 description = "Launch reminders, media, messages and commands locally, remotely or on a schedule"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -31,6 +31,7 @@ only-include = [
   "hint_signals.py",
   "hint_playback.py",
   "hint_network.py",
+  "hint_versions.py",
   "hint_completion.py",
   "hint_runtime.py",
   "hint_run.py",

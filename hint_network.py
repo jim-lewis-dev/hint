@@ -118,7 +118,8 @@ def _run_client(kind: str, *, timeout: float | None = None, config: dict | None 
     body = {"kind": kind, "config": config, "deadline": deadline, **arguments}
     try:
         result = subprocess.run(
-            [sys.executable, "-m", "hint_network", "--client-worker"],
+            # Use this installation even when invoked from an old source checkout.
+            [sys.executable, os.path.abspath(__file__), "--client-worker"],
             input=json.dumps(body), capture_output=True, text=True, timeout=allowance,
         )
     except subprocess.TimeoutExpired as error:
@@ -186,7 +187,10 @@ def remote(recipient: str, argv: list[str], *, timeout: float | None = None) -> 
 
 def discover(*, timeout: float | None = None) -> list[str]:
     """Collect responding HINT names within a bounded worker process."""
-    value = _run_client("discover", timeout=timeout)
+    return _peer_names(_run_client("discover", timeout=timeout))
+
+
+def _peer_names(value):
     if not isinstance(value, list) or any(
         not isinstance(name, str) or not name.startswith("hint_server_")
         or not _hint().NAME.fullmatch(name[len("hint_server_"):]) for name in value
@@ -268,10 +272,11 @@ def _client_worker(body: dict) -> int:
         remaining = body["deadline"] - time.monotonic()
         if remaining <= 0:
             raise _error("HINT network operation timed out")
-        messenger = AgentMessenger(_client_name(), NatsTransport(
+        transport = NatsTransport(
             config["nats_server"], connect_timeout=min(3.0, remaining),
             operation_timeout=min(3.0, remaining), close_timeout=min(1.0, remaining),
-        ))
+        )
+        messenger = AgentMessenger(_client_name(), transport)
         connected = True
         if body["kind"] == "discover":
             # Discovery waits out its whole window. Leave time to deliver the
@@ -283,6 +288,9 @@ def _client_worker(body: dict) -> int:
                 raise _error("HINT discovery timed out before it could collect replies")
             value = sorted(name for name in messenger.discover(timeout=window)
                            if name.startswith("hint_server_") and NAME.fullmatch(name))
+            if body.get("inventory"):
+                from hint_versions import broker_info
+                value = {"hosts": value, "broker": broker_info(transport)}
         else:
             command = shlex.join(["hint", *body["argv"]])
             now = time.time()

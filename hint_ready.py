@@ -558,7 +558,7 @@ def install(source, args, paths=None, *, check_dependencies=False, managed=False
             _validate_signals(python, table)
             progress('launcher')
             _run([stage / 'bin/hint', '--help'], capture=True, timeout=10)
-            _run([python, '-I', '-c', 'import hint, hint_runtime, hint_playback, hint_network, hint_completion, hint_run, hint_capture'], timeout=10)
+            _run([python, '-I', '-c', 'import hint, hint_runtime, hint_playback, hint_network, hint_completion, hint_run, hint_capture, hint_versions'], timeout=10)
             progress('gtk')
             _run(['/usr/bin/python3', '-c', "import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk"], timeout=10)
             progress('checkout')

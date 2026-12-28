@@ -248,6 +248,16 @@ class LiveServiceTests(ServiceFixture):
             result = subprocess.check_output([paths.command, "--run", "printf migrated"],
                                              cwd=self.root, env=env, timeout=10)
             self.assertEqual(result, b"migrated")
+            # The installed launcher must be usable from the mixed-version upgrade.
+            # Upstream checks can be unavailable or point at a different revision.
+            report = subprocess.run([paths.command, "--versions"], cwd=self.root, env=env,
+                                    text=True, capture_output=True, timeout=15)
+            self.assertIn(report.returncode, (0, 1), report.stderr)
+            self.assertIn("NATS broker  " + self.broker_url.split("://")[1], report.stdout)
+            self.assertIn(hostname(), report.stdout)
+            self.assertIn(hint_ready._checkout_revision(PROJECT)[:12], report.stdout)
+            self.assertNotIn("private", report.stdout)
+            self.assertEqual(saved, (paths.config.read_bytes(), paths.signals.read_bytes()))
 
     def test_real_service_remote_operations_clock_and_shutdown(self):
         self.configure(self.server_env, self.broker_url)

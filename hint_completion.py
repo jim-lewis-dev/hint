@@ -12,10 +12,10 @@ CONTROL_OPTIONS = frozenset(("--pause", "--resume", "--stop"))
 NAME_OPTIONS = DEFINITION_OPTIONS | CONTROL_OPTIONS | {"--status"}
 VALUE_OPTIONS = NAME_OPTIONS | {"--remote", "--time", "--action", "--popup", "--server", "--run", "--timeout"}
 OPTIONAL_VALUES = {"--fire", "--status"}
-OPERATIONS = NAME_OPTIONS | {"--list", "--discover", "--ready", "--run"}
+OPERATIONS = NAME_OPTIONS | {"--list", "--discover", "--versions", "--ready", "--run"}
 OPTIONS = (
     "--set", "--fire", "--pause", "--resume", "--stop", "--status",
-    "--get", "--remove", "--list", "--discover", "--ready",
+    "--get", "--remove", "--list", "--discover", "--versions", "--ready",
     "--remote", "--run", "--timeout", "--action", "--popup", "--time", "--no-time", "--wake", "--no-wake",
     "--server", "--local", "--enable-wake", "--help"
 )
@@ -112,7 +112,7 @@ def complete(words: list[str], cword: int) -> list[str]:
     if (pending in OPTIONAL_VALUES or pending == "--remote") and prefix.startswith("--") and not attached:
         pending = None
     if pending == "--remote":
-        if used & {"--discover", "--ready"}:
+        if used & {"--discover", "--versions", "--ready"}:
             return []
         from hint_network import discover
         candidates = discover(timeout=COMPLETION_TIMEOUT)
@@ -156,7 +156,7 @@ def complete(words: list[str], cword: int) -> list[str]:
             candidates.remove("--timeout")
         if used & {"--action", "--popup", "--time", "--no-time", "--wake", "--no-wake",
                    "--server", "--local", "--enable-wake"}:
-            candidates = [c for c in candidates if c != "--run"]
+            candidates = [c for c in candidates if c not in {"--run", "--versions"}]
         if "--set" not in used:
             forbidden = {"--time", "--no-time", "--wake", "--no-wake"}
             if "--fire" not in used or "--fire" in values:
@@ -165,10 +165,10 @@ def complete(words: list[str], cword: int) -> list[str]:
         if used & OPERATIONS:
             candidates = [c for c in candidates if c not in OPERATIONS]
         if remote_present:
-            candidates = [c for c in candidates if c not in {"--discover", "--ready"}]
+            candidates = [c for c in candidates if c not in {"--discover", "--versions", "--ready"}]
             if remote is None and not used & OPERATIONS:
                 candidates = [c for c in candidates if c in {"--list", "--help"}]
-        if used & {"--discover", "--ready"}:
+        if used & {"--discover", "--versions", "--ready"}:
             candidates = [c for c in candidates if c != "--remote"]
         if "--ready" not in used:
             candidates = [c for c in candidates if c not in {"--server", "--local", "--enable-wake"}]

@@ -144,6 +144,7 @@ removing the schedule. Neither command stops an active run.
 | `hint --status [NAME]` | Show service, schedule, and run information |
 | `hint --remove NAME` | Remove a saved definition and its schedule |
 | `hint --discover` | List responding HINT hostnames |
+| `hint --versions` | Check running HINT workers, messaging dependencies and the connected broker |
 
 Names use letters, digits, `_`, and `-`, and are case-sensitive. Spell options
 in full. Names of the form `HINT-` followed by digits, ignoring case, are reserved for
@@ -411,6 +412,34 @@ hardware/firmware-dependent and does not create a logged-in desktop session.
 HINT does not suspend the computer or send Wake-on-LAN packets. Test waking on
 each computer separately. Clearing a schedule retains its wake preference for
 a later schedule but leaves no alarm for that unscheduled action.
+
+## Check running versions
+
+```bash
+hint --versions
+```
+
+Run this once from any computer configured for network use. It asks each
+responding HINT worker for its live status, including this computer. With
+sync-subset pairing it also checks computers listed by the coordinator, so
+a missed discovery reply cannot silently remove a paired computer. Extra
+responders are labeled separately. A missing reply leaves the row unverified.
+
+HINT compares the running HINT, Agent Messenger and NATS Transport revisions
+with their public GitHub main branches. The check uses the 12 Git digits
+reported by each worker, even when releases share a package version.
+`differs` can mean a local change or an unpublished build. The Python
+client is compared with PyPI. The broker line uses the actual discovery
+connection's endpoint and server handshake, compared with the latest stable
+NATS server release. The paired coordinator can be a different computer.
+
+Only fixed public project URLs on GitHub and PyPI receive update checks.
+The command sends no LAN data to those services, runs no shell commands on
+peers, installs nothing and requires no publisher permission. Failed lookups
+leave the running values visible. Exit status 0 means all reported components
+matched, 1 means a difference or incomplete check, and 2 indicates a usage
+or configuration error. This covers HINT's own environment. Other applications
+can load separate copies of the same libraries.
 
 ## Keep each installation current
 
