@@ -1,4 +1,5 @@
 """Public CLI and paired command authorization, independent of a live broker."""
+import asyncio
 import base64
 import contextlib
 import io
@@ -62,6 +63,34 @@ class TerminalCLI(unittest.TestCase):
         self.assertEqual(output, "")
         self.assertNotEqual(code, 0)
         self.assertIn("Invalid command result", errors)
+
+
+class CoordinatorReads(unittest.IsolatedAsyncioTestCase):
+    async def test_only_repeat_a_lost_inventory_request_on_a_new_connection(self):
+        calls = []
+        class Unavailable(ValueError):
+            pass
+        @contextlib.asynccontextmanager
+        async def connection(node):
+            async def ask(op):
+                calls.append(op)
+                if len(calls) == 1:
+                    raise Unavailable("timeout")
+                return {"coordinator": "hub", "publishers": ["desk"]}
+            yield None, SimpleNamespace(ask=ask)
+        module = SimpleNamespace(connection=connection, Unavailable=Unavailable)
+        with patch.dict("sys.modules", exchange=module), patch.object(asyncio, "sleep"):
+            self.assertEqual(await hint_run._coordinator(SimpleNamespace(name="desk")), "hub")
+        self.assertEqual(calls, ["upgrade-info", "upgrade-info"])
+
+    async def test_untrusted_reply_does_not_retry_or_send_a_command(self):
+        module = SimpleNamespace(Unavailable=OSError)
+        with patch.dict("sys.modules", exchange=module), patch.object(hint_run, "_send") as send, \
+                patch.object(module, "connection", side_effect=ValueError("signature"), create=True) as connect:
+            with self.assertRaisesRegex(HintError, "No command sent"):
+                await hint_run._coordinator(SimpleNamespace(name="desk"))
+            connect.assert_called_once()
+            send.assert_not_called()
 
 
 class PairedRun(unittest.TestCase):

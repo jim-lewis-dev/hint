@@ -69,6 +69,34 @@ class Versions(unittest.TestCase):
         self.assertIn("Pine", report)
         self.assertEqual(report.count("current"), 3)
 
+    def test_slow_discovery_uses_original_broker_and_keeps_peer_case(self):
+        calls = []
+        def slow(kind, **kwargs):
+            if kind == "discover":
+                calls.append(kwargs)
+                if len(calls) == 1:
+                    raise hint.HintError("discovery timed out")
+                self.assertEqual(kwargs["config"]["nats_server"], self.settings["nats_server"])
+                self.assertGreaterEqual(kwargs["config"]["discovery_timeout_seconds"], 5)
+                kwargs["config"] = self.settings
+            return self.reply(kind, **kwargs)
+        with patch.object(hint_network, "_run_client", side_effect=slow):
+            self.invoke(0)
+        self.assertEqual(len(calls), 2)
+        self.assertCountEqual(self.requests, ["oak", "Pine"])
+        self.assertNotIn("discovery_timeout_seconds", self.settings)
+
+    def test_paired_handshake_survives_discovery_outage_without_false_success(self):
+        self.roster["broker"] = {"endpoint": "oak:17422", "version": "2.10.7"}
+        with patch.object(hint_network, "_run_client", side_effect=hint.HintError("secret")):
+            report = self.invoke(1)
+        self.assertIn("Discovery failed", report)
+        self.assertIn("running 2.10.7  latest stable 2.15.4  update", report)
+
+    def test_two_different_broker_reports_fail_verification(self):
+        self.roster["broker"] = {"endpoint": "other:3999", "version": self.server}
+        self.assertIn("differ", self.invoke(1))
+
     def test_same_version_different_git_commit_and_numeric_updates(self):
         self.workers["Pine"] = STACK.replace("a"*12, "d"*12).replace("2.17.0", "2.9.0")
         self.server = "2.10.29"

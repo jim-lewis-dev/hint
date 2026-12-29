@@ -29,7 +29,13 @@ def broker_info(transport):
     """Read the handshake on the actual discovery session. Never return a URL or credentials."""
     try:
         # The wrapper currently exposes connectivity but no server metadata.
-        client = transport._nc
+        return _handshake(transport._nc) if transport.is_connected else {}
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return {}
+
+
+def _handshake(client):
+    try:
         url = client.connected_url
         version = client.connected_server_version
         number = f"{version.major}.{version.minor}.{version.patch}"
@@ -37,7 +43,7 @@ def broker_info(transport):
             number += "-" + version.prerelease
         if version.build:
             number += "+" + version.build
-        if (transport.is_connected and number != "0.0.0-unknown" and
+        if (number != "0.0.0-unknown" and
                 re.fullmatch(r"[0-9A-Za-z.+-]{3,80}", number) and
                 re.fullmatch(r"[A-Za-z0-9._:%-]+", url.hostname or "") and url.port):
             host = f"[{url.hostname}]" if ":" in url.hostname else url.hostname
@@ -71,13 +77,13 @@ async def _roster():
     from hint_run import _paired
     _, node = _paired(client=True)
     from exchange import connection
-    async with connection(node) as (_, client):
+    async with connection(node) as (nc, client):
         info = await client.ask("upgrade-info")
         names = sorted(info["reports"])
         if (node.name not in names or info["coordinator"] not in names or
                 not all(NAME.fullmatch(host) for host in names)):
             raise ValueError("Invalid roster")
-        return {"hosts": names, "coordinator": info["coordinator"]}
+        return {"hosts": names, "coordinator": info["coordinator"], "broker": _handshake(nc)}
 
 
 def _checks(paired):
@@ -164,17 +170,17 @@ def collect():
     pending, count = _checks(paired)
     warnings = []
     try:
-        discovery = network._run_client("discover", config=settings, timeout=3, inventory=True)
+        discovery = network.discovery(settings, inventory=True)
         hosts = set(network._peer_names(discovery["hosts"]))
         broker = discovery["broker"]
     except (network.HintError, OSError, KeyError, TypeError):
         hosts, broker = set(), {}
-        warnings.append("Discovery failed. Check the configured NATS server.")
+        warnings.append("Discovery failed. HINT replies are unconfirmed.")
     hosts.add(network.hostname())
     workers = {}
     # Start answering peers immediately while upstream checks are still running.
     with ThreadPoolExecutor(max_workers=8) as pool:
-        limit = time.monotonic() + 3
+        limit = time.monotonic() + 7
         for host in sorted(hosts):
             workers[host] = pool.submit(_worker, host, settings, limit)
         refs = {}
@@ -188,11 +194,17 @@ def collect():
         if paired and not roster:
             warnings.append("Paired computer list unavailable. Some computers may be missing.")
         if roster:
+            paired_broker = roster.get("broker")
+            if paired_broker and not broker:
+                broker = dict(paired_broker)
+                warnings.append("Broker version from the paired sync-subset connection only.")
+            elif paired_broker and paired_broker != broker:
+                warnings.append("HINT and paired broker reports differ. Check the configured endpoints.")
             # The updater folds case. HINT addresses use the spelling from discovery.
             known = {host.lower() for host in hosts}
             for name in roster["hosts"]:
                 if name.lower() not in known:
-                    workers[name] = pool.submit(_worker, name, settings, time.monotonic() + 3)
+                    workers[name] = pool.submit(_worker, name, settings, time.monotonic() + 7)
         rows = {host: workers[host].result() for host in sorted(workers, key=str.lower)}
     spellings = Counter(host.lower() for host in rows)
     for host, row in rows.items():

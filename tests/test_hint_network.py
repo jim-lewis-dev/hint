@@ -334,6 +334,20 @@ class NetworkTests(unittest.TestCase):
             self.assertLessEqual(json.loads(run.call_args.kwargs["input"])["config"]["discovery_timeout_seconds"], 1.1)
         self.assertEqual(config["discovery_timeout_seconds"], 300)
 
+    def test_discover_recovers_on_same_port_without_extending_completion(self):
+        config = {"nats_server": "nats://example.test:17423", "discovery_timeout_seconds": 1}
+        for first in (hint.HintError("timeout"), []):
+            with patch.object(hint, "config", return_value=config), \
+                    patch.object(network, "_run_client", side_effect=[first, ["hint_server_Desk"]]) as run:
+                self.assertEqual(hint.run(["--discover"]), ["Desk"])
+                self.assertEqual([c.args[0] for c in run.call_args_list], ["discover", "discover"])
+                self.assertEqual(run.call_args.kwargs["config"], dict(config, discovery_timeout_seconds=5))
+                self.assertEqual(config["discovery_timeout_seconds"], 1)
+        with patch.object(network, "_run_client", side_effect=hint.HintError("timeout")) as run:
+            with self.assertRaises(hint.HintError):
+                network.discover(timeout=1.6)
+            run.assert_called_once()
+
     def test_supervisor_reads_error_from_already_exited_worker(self):
         event = json.dumps({"event": "error", "error": "broker refused the connection"})
         process = subprocess.Popen([sys.executable, "-c", f"print({event!r})"], stdout=subprocess.PIPE)

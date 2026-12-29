@@ -185,9 +185,24 @@ def remote(recipient: str, argv: list[str], *, timeout: float | None = None) -> 
     return value
 
 
+def discovery(settings, *, inventory=False):
+    """Retry only read-only discovery, on the same endpoint. Keep completion fast."""
+    options = {"inventory": True} if inventory else {}
+    try:
+        answer = _run_client("discover", config=settings, timeout=3 if inventory else None, **options)
+        if (answer.get("hosts") if inventory and isinstance(answer, dict) else answer):
+            return answer
+    except HintError:
+        pass
+    extended = dict(settings, discovery_timeout_seconds=5.0)
+    return _run_client("discover", config=extended, timeout=6, **options)
+
+
 def discover(*, timeout: float | None = None) -> list[str]:
     """Collect responding HINT names within a bounded worker process."""
-    return _peer_names(_run_client("discover", timeout=timeout))
+    if timeout is not None:
+        return _peer_names(_run_client("discover", timeout=timeout))
+    return _peer_names(discovery(_configured()))
 
 
 def _peer_names(value):

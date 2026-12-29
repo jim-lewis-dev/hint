@@ -52,12 +52,18 @@ def _paired(client=False):
 
 
 async def _coordinator(node):
-    from exchange import connection
-    try:
-        async with connection(node) as (_, client):
-            info = await client.ask("upgrade-info")
-    except Exception:
-        raise HintError("Cannot verify the sync-subset coordinator. No command sent.") from None
+    from exchange import connection, Unavailable
+    for attempt in range(2):
+        try:
+            async with connection(node) as (_, client):
+                info = await client.ask("upgrade-info")
+            break
+        except (Unavailable, OSError, asyncio.TimeoutError):
+            if attempt:
+                raise HintError("No verified coordinator reply after two reads. No command sent.") from None
+            await asyncio.sleep(0.4)
+        except Exception:
+            raise HintError("Cannot verify the sync-subset coordinator. No command sent.") from None
     _check(node.name in info["publishers"], "Remote --run requires updater publisher permission.")
     return info["coordinator"]
 

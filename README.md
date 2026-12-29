@@ -277,6 +277,14 @@ Git revisions reported by the running network worker at startup. Use
 `hint --status --remote HOST` to check a peer. Older peers and services
 without an active worker can omit the messaging line.
 
+If discovery times out or returns no names, HINT tries one longer read on
+the same configured endpoint. Shell completion keeps its short deadline.
+`hint --versions` also reads the running broker version during the paired
+sync-subset inventory request. A successful inventory can still show the
+broker version when discovery fails. Missing workers, conflicting broker
+reports and unavailable upstream versions all give a nonzero exit status.
+HINT never retries a command that could change anything.
+
 Remote commands run as the receiving desktop user. Use a broker accessible only
 to trusted users and computers, with appropriate NATS authentication and network
 controls: a client permitted to send HINT requests can launch commands on the
