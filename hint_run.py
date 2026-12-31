@@ -5,9 +5,11 @@ import asyncio
 import base64
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import sys
 import threading
 import time
@@ -19,6 +21,7 @@ import hint_runtime
 # A restarted worker must reject even a previously valid unexpired request.
 _SESSION = secrets.token_hex(16)
 _IMPORT = threading.Lock()
+_LEGACY_IMPORTS = {}
 _REQUEST = "hint/run/1"
 _GRANT = "hint/grant/1"
 _REPLY = "hint/result/1"
@@ -29,20 +32,55 @@ def _check(condition, message="Invalid HINT command request."):
         raise HintError(message)
 
 
+def _archive(home):
+    """Keep a constant zipimport origin across the managed link-to-file switch."""
+    current = home / ".local/share/sync-subset/runtime/current.pyz"
+    original = home / ".local/bin" / current.parents[1].name  # permanent project ID
+    active = current.with_name("active.json")
+    try:
+        # Older installations have only the original, regular file. A broken
+        # runtime or a retired launcher must never trigger a fallback.
+        installed = os.path.lexists(current)
+        archive = current if installed else original
+        target = archive
+        if installed and current.is_symlink():
+            _check(os.readlink(current) == str(original), "Unexpected updater runtime link.")
+            target = original
+        if target == original:
+            _check(not os.path.lexists(active), "Restore the active updater runtime.")
+        info = target.lstat()
+        _check(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+               and not info.st_mode & 0o022 and archive.resolve(strict=True) == target,
+               "Check updater location, ownership and permissions.")
+        return archive
+    except (OSError, RuntimeError):
+        raise HintError("Remote --run requires an installed, paired sync-subset.") from None
+
+
 def _paired(client=False):
     """Use the installed updater's trust store. Never copy or send private keys."""
-    archive = Path.home() / ".local/bin/sync-subset"
-    _check(archive.is_file() and not archive.is_symlink(),
-           "Remote --run requires an installed, paired sync-subset.")
     with _IMPORT:
+        archive = _archive(Path.home())
+        legacy = archive.parent == Path.home() / ".local/bin"
+        if not legacy:
+            # A running worker can predate creation of the stable link. Reload
+            # only imports we made ourselves from the former regular file.
+            for name, module in _LEGACY_IMPORTS.items():
+                if sys.modules.get(name) is module:
+                    del sys.modules[name]
+            _LEGACY_IMPORTS.clear()
         sys.path.insert(0, str(archive))
         try:
             import identity
             _check(Path(identity.__file__).parent == archive, "Unexpected sync-subset identity module.")
+            if legacy:
+                _LEGACY_IMPORTS["identity"] = identity
             # Only the initiating CLI needs the updater's network client.
             if client:
                 import exchange
                 _check(Path(exchange.__file__).parent == archive, "Unexpected sync-subset client module.")
+                if legacy:
+                    _LEGACY_IMPORTS["exchange"] = exchange
             node = identity.Installation(Path.home()).load()
             return identity, node
         except Exception:

@@ -181,7 +181,7 @@ Use `--run` for a one-time command. The first example prints project status
 from `beacon` in your terminal. The second saves its disk report locally.
 
 ```bash
-hint --remote beacon --run 'sync-subset status --no-watch'
+hint --remote beacon --run '"$HOME/.local/share/sync-subset/runtime/current.pyz" status --no-watch'
 hint --remote beacon --run 'df -h "$HOME"' > disk-report.txt
 ```
 
@@ -192,6 +192,10 @@ For a local check, `hint --run 'hostname -s'` needs only the local HINT service.
 
 Remote use of `--run` requires HINT 0.2.0 or later on the sender, named
 receiver and coordinator, with sync-subset 1.2.6 or later paired on all three.
+For a renamed updater, use HINT 0.3.2 or later on all three computers.
+HINT loads pairing from the permanent runtime shown above. Before the first
+rename, this can be a managed link to the original launcher. Older paired
+installations can still use the original regular file when no runtime exists.
 The sender must be an authorized updater publisher. Use a private, trusted
 NATS broker. Signatures authenticate the exchange. Keep secrets out of
 commands and output, since the broker carries both and your shell may keep
